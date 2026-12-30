@@ -1,0 +1,39 @@
+[package]
+name = "system-optimizer-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Embeds `frontend/dist` by default so `cargo build --release` produces a directly runnable GUI.
+# For Vite HMR dev server mode, run: `npx tauri dev --no-default-features ...`
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[[bin]]
+name = "SystemOptimizer"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+optimizer-common.workspace = true
+optimizer-core.workspace = true
+optimizer-windows.workspace = true
+optimizer-process.workspace = true
+optimizer-memory.workspace = true
+optimizer-monitor.workspace = true
+optimizer-rules.workspace = true
+optimizer-storage.workspace = true
+optimizer-ipc.workspace = true
+tauri.workspace = true
+tauri-plugin-single-instance.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-service.workspace = true

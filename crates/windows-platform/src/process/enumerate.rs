@@ -1,0 +1,366 @@
+//! Windows process enumeration using Toolhelp32 + least-privilege `OpenProcess`.
+//!
+//! Handles exited processes, access denied (PPL / elevated targets), and PID reuse gracefully
+//! without ever aborting enumeration or holding persistent process handles.
+
+use std::ffi::OsString;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStringExt;
+
+use windows::core::{BOOL, PWSTR};
+use windows::Win32::Foundation::{FILETIME, HANDLE};
+use windows::Win32::Security::{
+    GetTokenInformation, LookupAccountSidW, TokenElevation, TokenUser, SID_NAME_USE,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows::Win32::System::Threading::{
+    GetPriorityClass, GetProcessAffinityMask, GetProcessDefaultCpuSets, GetProcessHandleCount,
+    GetProcessTimes, IsProcessCritical, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+use optimizer_common::{OptimizerError, Result};
+use optimizer_core::{PriorityClass, ProcessIdentity, ProcessStatus, RawProcessSample};
+
+use crate::handle::{filetime_to_u64, filetime_to_unix_ms, map_win_error, OwnedHandle};
+
+/// Enumerates all running Windows processes using `CreateToolhelp32Snapshot` + `Process32FirstW/NextW`.
+pub fn enumerate_processes() -> Result<Vec<RawProcessSample>> {
+    // SAFETY: `CreateToolhelp32Snapshot` with `TH32CS_SNAPPROCESS` takes plain integer arguments
+    // and returns an owned snapshot handle wrapped immediately in `OwnedHandle`.
+    let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .map_err(|e| map_win_error("CreateToolhelp32Snapshot", "system", e))?;
+    let snapshot = OwnedHandle::from_raw(raw_snap).ok_or_else(|| OptimizerError::Win32Error {
+        api: "CreateToolhelp32Snapshot",
+        code: 0,
+        message: "Returned invalid snapshot handle".to_string(),
+    })?;
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    let mut results = Vec::with_capacity(256);
+
+    // SAFETY: `snapshot` is a valid Toolhelp32 snapshot handle and `entry.dwSize` is initialized.
+    let first_ok = unsafe { Process32FirstW(snapshot.as_raw(), &mut entry) };
+    if first_ok.is_err() {
+        return Ok(results);
+    }
+
+    loop {
+        let pid = entry.th32ProcessID;
+        let parent_pid = entry.th32ParentProcessID;
+        let thread_count = entry.cntThreads;
+        let name = utf16_null_terminated_to_string(&entry.szExeFile);
+
+        let sample = collect_single_process(pid, parent_pid, thread_count, name);
+        results.push(sample);
+
+        // SAFETY: `snapshot` remains valid for the duration of this loop; `entry` is reused.
+        if unsafe { Process32NextW(snapshot.as_raw(), &mut entry) }.is_err() {
+            break;
+        }
+    }
+
+    Ok(results)
+}
+
+fn collect_single_process(
+    pid: u32,
+    parent_pid: u32,
+    thread_count: u32,
+    name: String,
+) -> RawProcessSample {
+    let mut sample = RawProcessSample {
+        identity: ProcessIdentity::new(pid, 0),
+        parent_pid,
+        name,
+        exe_path: None,
+        start_time_unix_ms: None,
+        kernel_time_100ns: 0,
+        user_time_100ns: 0,
+        working_set_bytes: 0,
+        peak_working_set_bytes: 0,
+        private_bytes: 0,
+        pagefile_usage_bytes: 0,
+        thread_count,
+        handle_count: 0,
+        priority: None,
+        cpu_sets: Vec::new(),
+        affinity_mask: None,
+        username: None,
+        is_elevated: None,
+        is_critical: pid == 0 || pid == 4,
+        access_limited: false,
+        status: ProcessStatus::Running,
+    };
+
+    if pid == 0 || pid == 4 {
+        sample.access_limited = true;
+        return sample;
+    }
+
+    // Open with least-privilege PROCESS_QUERY_LIMITED_INFORMATION.
+    // SAFETY: `OpenProcess` with read-only limited query access; handle wrapped in `OwnedHandle`
+    // and closed before returning from this function.
+    let Ok(raw_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        sample.access_limited = true;
+        return sample;
+    };
+
+    let Some(handle) = OwnedHandle::from_raw(raw_handle) else {
+        sample.access_limited = true;
+        return sample;
+    };
+
+    let h = handle.as_raw();
+
+    // 1. Process times (creation time uniquely identifies process instance alongside PID).
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: Valid handle + valid stack pointers.
+    if unsafe { GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) }.is_ok() {
+        let creation_100ns = filetime_to_u64(creation);
+        sample.identity = ProcessIdentity::new(pid, creation_100ns);
+        sample.start_time_unix_ms = filetime_to_unix_ms(creation_100ns);
+        sample.kernel_time_100ns = filetime_to_u64(kernel);
+        sample.user_time_100ns = filetime_to_u64(user);
+    }
+
+    // 2. Full executable path.
+    sample.exe_path = query_full_image_path(h);
+
+    // 3. Memory counters (WorkingSet, PeakWorkingSet, PagefileUsage, PrivateUsage).
+    let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` is ABI-compatible with `PROCESS_MEMORY_COUNTERS`
+    // when `cb` is set to `size_of::<PROCESS_MEMORY_COUNTERS_EX>()`.
+    if unsafe {
+        GetProcessMemoryInfo(
+            h,
+            &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        )
+    }
+    .is_ok()
+    {
+        sample.working_set_bytes = pmc.WorkingSetSize as u64;
+        sample.peak_working_set_bytes = pmc.PeakWorkingSetSize as u64;
+        sample.pagefile_usage_bytes = pmc.PagefileUsage as u64;
+        sample.private_bytes = pmc.PrivateUsage as u64;
+    }
+
+    // 4. Handle count.
+    let mut handle_count: u32 = 0;
+    // SAFETY: Valid handle + stack output pointer.
+    if unsafe { GetProcessHandleCount(h, &mut handle_count) }.is_ok() {
+        sample.handle_count = handle_count;
+    }
+
+    // 5. Priority class.
+    // SAFETY: Valid handle with query permission.
+    let raw_priority = unsafe { GetPriorityClass(h) };
+    if raw_priority != 0 {
+        sample.priority = PriorityClass::from_win32_raw(raw_priority);
+    }
+
+    // 6. CPU Sets (supports >64 logical CPUs) + legacy affinity mask fallback info.
+    sample.cpu_sets = query_default_cpu_sets(h);
+    let mut proc_mask: usize = 0;
+    let mut sys_mask: usize = 0;
+    // SAFETY: Valid handle + stack output pointers.
+    if unsafe { GetProcessAffinityMask(h, &mut proc_mask, &mut sys_mask) }.is_ok() {
+        sample.affinity_mask = Some(proc_mask as u64);
+    }
+
+    // 7. Critical process flag (`IsProcessCritical`).
+    let mut critical = BOOL(0);
+    // SAFETY: Valid handle with PROCESS_QUERY_LIMITED_INFORMATION.
+    if unsafe { IsProcessCritical(h, &mut critical) }.is_ok() {
+        sample.is_critical = critical.as_bool();
+    }
+
+    // 8. Token elevation & username (best-effort; fails cleanly for higher-privilege processes).
+    let (username, is_elevated) = query_token_user_and_elevation(h);
+    sample.username = username;
+    sample.is_elevated = is_elevated;
+
+    sample
+}
+
+/// Queries the Win32 full executable image path for an open process handle.
+pub(crate) fn query_full_image_path(handle: HANDLE) -> Option<String> {
+    let mut buf = vec![0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: Buffer length matches `len`; Win32 writes at most `len` UTF-16 code units.
+    if unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    }
+    .is_ok()
+    {
+        return Some(OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned());
+    }
+
+    // Retry once with an extended path buffer for long paths (>512 chars).
+    let mut large_buf = vec![0u16; 4096];
+    let mut large_len = large_buf.len() as u32;
+    // SAFETY: Buffer length matches `large_len`.
+    if unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(large_buf.as_mut_ptr()),
+            &mut large_len,
+        )
+    }
+    .is_ok()
+    {
+        return Some(
+            OsString::from_wide(&large_buf[..large_len as usize])
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+
+    None
+}
+
+/// Queries default CPU Set IDs for an open process handle using the two-call pattern.
+pub(crate) fn query_default_cpu_sets(handle: HANDLE) -> Vec<u32> {
+    let mut required: u32 = 0;
+    // SAFETY: First call queries required count with `None` buffer.
+    let _ = unsafe { GetProcessDefaultCpuSets(handle, None, &mut required) };
+    if required == 0 {
+        return Vec::new();
+    }
+
+    let mut ids = vec![0u32; required as usize];
+    let mut written: u32 = 0;
+    // SAFETY: `ids` has capacity for `required` u32 elements.
+    if unsafe { GetProcessDefaultCpuSets(handle, Some(&mut ids), &mut written) }.as_bool() {
+        ids.truncate(written as usize);
+        ids
+    } else {
+        Vec::new()
+    }
+}
+
+/// Queries token elevation and `DOMAIN\User` account name for a process handle.
+pub(crate) fn query_token_user_and_elevation(handle: HANDLE) -> (Option<String>, Option<bool>) {
+    let mut raw_token = HANDLE::default();
+    // SAFETY: `OpenProcessToken` returns a token handle immediately wrapped in `OwnedHandle`.
+    if unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut raw_token) }.is_err() {
+        return (None, None);
+    }
+    let Some(token) = OwnedHandle::from_raw(raw_token) else {
+        return (None, None);
+    };
+
+    // Elevation
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut ret_len: u32 = 0;
+    // SAFETY: `elevation` size matches `size_of::<TOKEN_ELEVATION>()`.
+    let is_elevated = if unsafe {
+        GetTokenInformation(
+            token.as_raw(),
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut core::ffi::c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    }
+    .is_ok()
+    {
+        Some(elevation.TokenIsElevated != 0)
+    } else {
+        None
+    };
+
+    // User SID -> Account Name
+    let mut needed: u32 = 0;
+    // SAFETY: Size-query call with `None` buffer.
+    let _ = unsafe { GetTokenInformation(token.as_raw(), TokenUser, None, 0, &mut needed) };
+    let username = if needed > 0 && needed < 65_536 {
+        let mut buf = vec![0u8; needed as usize];
+        // SAFETY: `buf` has exact size `needed` returned by Windows.
+        if unsafe {
+            GetTokenInformation(
+                token.as_raw(),
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                needed,
+                &mut needed,
+            )
+        }
+        .is_ok()
+        {
+            // SAFETY: Buffer contains a valid `TOKEN_USER` struct initialized by `GetTokenInformation`.
+            let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+            lookup_sid_account(token_user.User.Sid)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    (username, is_elevated)
+}
+
+fn lookup_sid_account(sid: windows::Win32::Security::PSID) -> Option<String> {
+    let mut name_buf = vec![0u16; 256];
+    let mut domain_buf = vec![0u16; 256];
+    let mut name_len = name_buf.len() as u32;
+    let mut domain_len = domain_buf.len() as u32;
+    let mut sid_use = SID_NAME_USE::default();
+
+    // SAFETY: Buffers match lengths passed to `LookupAccountSidW`, and `sid` is valid
+    // for the lifetime of the `TOKEN_USER` buffer in caller.
+    let ok = unsafe {
+        LookupAccountSidW(
+            None,
+            sid,
+            Some(PWSTR(name_buf.as_mut_ptr())),
+            &mut name_len,
+            Some(PWSTR(domain_buf.as_mut_ptr())),
+            &mut domain_len,
+            &mut sid_use,
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+
+    let name = OsString::from_wide(&name_buf[..name_len as usize])
+        .to_string_lossy()
+        .into_owned();
+    let domain = OsString::from_wide(&domain_buf[..domain_len as usize])
+        .to_string_lossy()
+        .into_owned();
+
+    if domain.is_empty() {
+        Some(name)
+    } else {
+        Some(format!("{domain}\\{name}"))
+    }
+}
+
+fn utf16_null_terminated_to_string(slice: &[u16]) -> String {
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    OsString::from_wide(&slice[..end])
+        .to_string_lossy()
+        .into_owned()
+}

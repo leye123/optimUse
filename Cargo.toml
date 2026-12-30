@@ -1,0 +1,77 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common",
+    "crates/core",
+    "crates/windows-platform",
+    "crates/process-manager",
+    "crates/system-monitor",
+    "crates/memory-manager",
+    "crates/storage",
+    "crates/rule-engine",
+    "crates/ipc",
+    "apps/service",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal crates
+optimizer-common = { path = "crates/common" }
+optimizer-core = { path = "crates/core" }
+optimizer-windows = { path = "crates/windows-platform" }
+optimizer-process = { path = "crates/process-manager" }
+optimizer-memory = { path = "crates/memory-manager" }
+optimizer-monitor = { path = "crates/system-monitor" }
+optimizer-rules = { path = "crates/rule-engine" }
+optimizer-storage = { path = "crates/storage" }
+optimizer-ipc = { path = "crates/ipc" }
+
+# Core async & serialization
+tokio = { version = "1.54", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Errors & concurrency
+anyhow = "1.0"
+thiserror = "2.0"
+parking_lot = "0.12"
+
+# Logging & time & identifiers
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.26", features = ["v4", "serde"] }
+
+# System & DB & Windows
+sysinfo = "0.40"
+rusqlite = { version = "0.43", features = ["bundled"] }
+windows-service = "0.8"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Desktop (Tauri 2)
+tauri = { version = "2.12", features = ["tray-icon"] }
+tauri-build = "2.7"
+tauri-plugin-single-instance = "2.5"

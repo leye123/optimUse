@@ -1,0 +1,15 @@
+[package]
+name = "optimizer-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+optimizer-common.workspace = true
+optimizer-core.workspace = true
+optimizer-process.workspace = true
+optimizer-memory.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+uuid.workspace = true

@@ -1,0 +1,671 @@
+//! Stateful `ProcessManager` coordinating enumeration, delta updates, guarded mutations,
+//! read-back verification, and original-state rollback tracking.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use optimizer_common::{
+    is_critical_pid, is_protected_process_name, validate_process_action, OptimizerError,
+    ProcessActionKind, Result,
+};
+use optimizer_core::{
+    CpuAffinityInfo, OperationLogEntry, PriorityClass, ProcessDeltaUpdate, ProcessDetail,
+    ProcessIdentity, ProcessInfo, ProcessPlatform, SavedProcessState,
+};
+use parking_lot::RwLock;
+
+use crate::cpu_calc::ProcessCpuTracker;
+
+struct ManagerState {
+    tracker: ProcessCpuTracker,
+    processes: HashMap<ProcessIdentity, ProcessInfo>,
+    saved_states: HashMap<ProcessIdentity, SavedProcessState>,
+    last_refresh_ms: i64,
+}
+
+/// Manages live process state, incremental deltas, safe mutations, and rollback history.
+pub struct ProcessManager<P: ProcessPlatform> {
+    platform: Arc<P>,
+    self_pid: u32,
+    state: RwLock<ManagerState>,
+}
+
+impl<P: ProcessPlatform> ProcessManager<P> {
+    pub fn new(platform: Arc<P>, logical_cpus: u32) -> Self {
+        Self {
+            platform,
+            self_pid: std::process::id(),
+            state: RwLock::new(ManagerState {
+                tracker: ProcessCpuTracker::new(logical_cpus),
+                processes: HashMap::with_capacity(256),
+                saved_states: HashMap::new(),
+                last_refresh_ms: 0,
+            }),
+        }
+    }
+
+    /// Loads previously persisted rollback states (e.g., after service restart).
+    pub fn load_saved_states(&self, states: Vec<SavedProcessState>) {
+        let mut guard = self.state.write();
+        for s in states {
+            guard.saved_states.insert(s.identity, s);
+        }
+    }
+
+    /// Refreshes all running processes from the OS and produces an incremental `ProcessDeltaUpdate`.
+    pub fn refresh(&self) -> Result<ProcessDeltaUpdate> {
+        let raw_samples = self.platform.enumerate_processes()?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let mut guard = self.state.write();
+        let is_first = guard.last_refresh_ms == 0;
+        let mut live_ids = HashSet::with_capacity(raw_samples.len());
+        let mut updated = Vec::new();
+
+        for raw in raw_samples {
+            let id = raw.identity;
+            live_ids.insert(id);
+
+            let cpu = guard.tracker.record_sample(
+                id,
+                raw.kernel_time_100ns,
+                raw.user_time_100ns,
+                raw.working_set_bytes,
+                raw.private_bytes,
+                now_ms,
+            );
+
+            let is_protected = raw.is_critical
+                || is_critical_pid(id.pid)
+                || is_protected_process_name(&raw.name)
+                || id.pid == self.self_pid;
+
+            let prev_opt = guard.processes.get(&id);
+            let managed_by_rule = prev_opt.and_then(|p| p.managed_by_rule.clone());
+            let throttled_by_scheduler = prev_opt.map(|p| p.throttled_by_scheduler).unwrap_or(false);
+
+            let info = ProcessInfo {
+                identity: id,
+                pid: id.pid,
+                parent_pid: raw.parent_pid,
+                name: raw.name,
+                exe_path: raw.exe_path,
+                start_time_unix_ms: raw.start_time_unix_ms,
+                cpu_usage_normalized_pct: cpu.normalized_pct,
+                cpu_usage_single_core_pct: cpu.single_core_pct,
+                working_set_bytes: raw.working_set_bytes,
+                peak_working_set_bytes: raw.peak_working_set_bytes,
+                private_bytes: raw.private_bytes,
+                pagefile_usage_bytes: raw.pagefile_usage_bytes,
+                thread_count: raw.thread_count,
+                handle_count: raw.handle_count,
+                priority: raw.priority,
+                cpu_sets: raw.cpu_sets,
+                affinity_mask: raw.affinity_mask,
+                username: raw.username,
+                is_elevated: raw.is_elevated,
+                is_critical: raw.is_critical,
+                is_protected,
+                access_limited: raw.access_limited,
+                status: raw.status,
+                managed_by_rule,
+                throttled_by_scheduler,
+            };
+
+            let changed = match prev_opt {
+                None => true,
+                Some(old) => process_meaningfully_changed(old, &info),
+            };
+
+            if is_first || changed {
+                updated.push(info.clone());
+            }
+            guard.processes.insert(id, info);
+        }
+
+        let mut removed = Vec::new();
+        guard.processes.retain(|id, _| {
+            if live_ids.contains(id) {
+                true
+            } else {
+                removed.push(*id);
+                false
+            }
+        });
+        guard.tracker.prune_exited(&live_ids);
+        guard.saved_states.retain(|id, _| live_ids.contains(id));
+        guard.last_refresh_ms = now_ms;
+
+        Ok(ProcessDeltaUpdate {
+            updated,
+            removed,
+            total_count: guard.processes.len(),
+            timestamp_ms: now_ms,
+            full_sync: is_first,
+        })
+    }
+
+    /// Returns a snapshot of all currently tracked processes.
+    pub fn list_processes(&self) -> Vec<ProcessInfo> {
+        self.state.read().processes.values().cloned().collect()
+    }
+
+    /// Resolves a live `ProcessInfo` by PID (picking the active instance).
+    pub fn find_by_pid(&self, pid: u32) -> Option<ProcessInfo> {
+        self.state
+            .read()
+            .processes
+            .values()
+            .find(|p| p.pid == pid)
+            .cloned()
+    }
+
+    /// Returns detailed view including CPU history and saved rollback baseline.
+    pub fn get_process_detail(
+        &self,
+        pid: u32,
+        matching_rule_ids: Vec<String>,
+    ) -> Result<ProcessDetail> {
+        let guard = self.state.read();
+        let info = guard
+            .processes
+            .values()
+            .find(|p| p.pid == pid)
+            .cloned()
+            .ok_or(OptimizerError::ProcessNotFound { pid })?;
+
+        let cpu_history = guard.tracker.get_history(&info.identity);
+        let saved = guard.saved_states.get(&info.identity);
+
+        Ok(ProcessDetail {
+            info,
+            cpu_history,
+            original_priority: saved.and_then(|s| s.original_priority),
+            original_cpu_sets: saved.and_then(|s| s.original_cpu_sets.clone()),
+            matching_rule_ids,
+        })
+    }
+
+    /// Updates rule/scheduler status annotations on a tracked process for UI visibility.
+    pub fn set_process_annotations(
+        &self,
+        identity: ProcessIdentity,
+        managed_by_rule: Option<String>,
+        throttled_by_scheduler: bool,
+    ) {
+        let mut guard = self.state.write();
+        if let Some(p) = guard.processes.get_mut(&identity) {
+            p.managed_by_rule = managed_by_rule;
+            p.throttled_by_scheduler = throttled_by_scheduler;
+        }
+    }
+
+    /// Changes process priority with safety checks, explicit RealTime confirmation,
+    /// rollback snapshot recording, and mandatory OS read-back verification.
+    pub fn set_priority(
+        &self,
+        pid: u32,
+        target_priority: PriorityClass,
+        confirm_dangerous_realtime: bool,
+        source: &str,
+        actor: &str,
+    ) -> Result<(PriorityClass, OperationLogEntry, Option<SavedProcessState>)> {
+        if target_priority.is_dangerous() && !confirm_dangerous_realtime {
+            return Err(OptimizerError::InvalidArgument(
+                "Setting RealTime priority requires explicit high-risk user confirmation"
+                    .to_string(),
+            ));
+        }
+
+        let proc_info = self
+            .find_by_pid(pid)
+            .ok_or(OptimizerError::ProcessNotFound { pid })?;
+
+        validate_process_action(
+            proc_info.pid,
+            &proc_info.name,
+            proc_info.is_critical,
+            proc_info.pid == self.self_pid,
+            ProcessActionKind::SetPriority,
+        )?;
+
+        let before = self
+            .platform
+            .get_priority(proc_info.identity)
+            .ok()
+            .or(proc_info.priority);
+
+        let mut log = OperationLogEntry::new("process", "set_priority", actor);
+        log.target_pid = Some(proc_info.pid);
+        log.target_process = Some(proc_info.name.clone());
+        log.before_value = before.map(|p| p.as_str().to_string());
+
+        match self.platform.set_priority(proc_info.identity, target_priority) {
+            Ok(verified) => {
+                log.after_value = Some(verified.as_str().to_string());
+                log.success = true;
+
+                let saved_snapshot = {
+                    let mut guard = self.state.write();
+                    if let Some(p) = guard.processes.get_mut(&proc_info.identity) {
+                        p.priority = Some(verified);
+                    }
+                    let entry = guard
+                        .saved_states
+                        .entry(proc_info.identity)
+                        .or_insert_with(|| SavedProcessState {
+                            identity: proc_info.identity,
+                            process_name: proc_info.name.clone(),
+                            original_priority: before,
+                            applied_priority: Some(verified),
+                            original_cpu_sets: None,
+                            applied_cpu_sets: None,
+                            source: source.to_string(),
+                            saved_at_ms: chrono::Utc::now().timestamp_millis(),
+                        });
+                    if entry.original_priority.is_none() {
+                        entry.original_priority = before;
+                    }
+                    entry.applied_priority = Some(verified);
+                    Some(entry.clone())
+                };
+
+                Ok((verified, log, saved_snapshot))
+            }
+            Err(err) => {
+                log.success = false;
+                log.error_message = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Sets process CPU Sets (or resets when `cpu_set_ids` is empty) with OS verification.
+    pub fn set_cpu_sets(
+        &self,
+        pid: u32,
+        cpu_set_ids: &[u32],
+        source: &str,
+        actor: &str,
+    ) -> Result<(CpuAffinityInfo, OperationLogEntry, Option<SavedProcessState>)> {
+        let proc_info = self
+            .find_by_pid(pid)
+            .ok_or(OptimizerError::ProcessNotFound { pid })?;
+
+        validate_process_action(
+            proc_info.pid,
+            &proc_info.name,
+            proc_info.is_critical,
+            proc_info.pid == self.self_pid,
+            ProcessActionKind::SetCpuSets,
+        )?;
+
+        let before = self
+            .platform
+            .get_cpu_affinity(proc_info.identity)
+            .map(|a| a.cpu_set_ids)
+            .unwrap_or_else(|_| proc_info.cpu_sets.clone());
+
+        let mut log = OperationLogEntry::new("process", "set_cpu_sets", actor);
+        log.target_pid = Some(proc_info.pid);
+        log.target_process = Some(proc_info.name.clone());
+        log.before_value = Some(format!("{before:?}"));
+
+        match self.platform.set_cpu_sets(proc_info.identity, cpu_set_ids) {
+            Ok(verified) => {
+                log.after_value = Some(format!("{:?}", verified.cpu_set_ids));
+                log.success = true;
+
+                let saved_snapshot = {
+                    let mut guard = self.state.write();
+                    if let Some(p) = guard.processes.get_mut(&proc_info.identity) {
+                        p.cpu_sets = verified.cpu_set_ids.clone();
+                        p.affinity_mask = verified.legacy_mask;
+                    }
+                    let entry = guard
+                        .saved_states
+                        .entry(proc_info.identity)
+                        .or_insert_with(|| SavedProcessState {
+                            identity: proc_info.identity,
+                            process_name: proc_info.name.clone(),
+                            original_priority: None,
+                            applied_priority: None,
+                            original_cpu_sets: Some(before.clone()),
+                            applied_cpu_sets: Some(verified.cpu_set_ids.clone()),
+                            source: source.to_string(),
+                            saved_at_ms: chrono::Utc::now().timestamp_millis(),
+                        });
+                    if entry.original_cpu_sets.is_none() {
+                        entry.original_cpu_sets = Some(before);
+                    }
+                    entry.applied_cpu_sets = Some(verified.cpu_set_ids.clone());
+                    Some(entry.clone())
+                };
+
+                Ok((verified, log, saved_snapshot))
+            }
+            Err(err) => {
+                log.success = false;
+                log.error_message = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Restores a process's priority and CPU Sets back to its originally captured state,
+    /// only reverting attributes that still match what this software previously applied.
+    pub fn restore_original(&self, pid: u32, actor: &str) -> Result<OperationLogEntry> {
+        let proc_info = self
+            .find_by_pid(pid)
+            .ok_or(OptimizerError::ProcessNotFound { pid })?;
+
+        let saved = self
+            .state
+            .read()
+            .saved_states
+            .get(&proc_info.identity)
+            .cloned()
+            .ok_or_else(|| {
+                OptimizerError::InvalidArgument(format!(
+                    "No saved original configuration recorded for PID {pid}"
+                ))
+            })?;
+
+        let mut restored_parts = Vec::new();
+
+        if let (Some(orig), Some(applied)) = (saved.original_priority, saved.applied_priority) {
+            if let Ok(current) = self.platform.get_priority(proc_info.identity) {
+                if current == applied {
+                    let verified = self.platform.set_priority(proc_info.identity, orig)?;
+                    restored_parts.push(format!("priority->{}", verified.as_str()));
+                }
+            }
+        }
+
+        if let (Some(orig_sets), Some(applied_sets)) =
+            (&saved.original_cpu_sets, &saved.applied_cpu_sets)
+        {
+            if let Ok(current) = self.platform.get_cpu_affinity(proc_info.identity) {
+                if current.cpu_set_ids == *applied_sets {
+                    let verified = self.platform.set_cpu_sets(proc_info.identity, orig_sets)?;
+                    restored_parts.push(format!("cpu_sets->{:?}", verified.cpu_set_ids));
+                }
+            }
+        }
+
+        self.state.write().saved_states.remove(&proc_info.identity);
+
+        let mut log = OperationLogEntry::new("process", "restore_original", actor);
+        log.target_pid = Some(proc_info.pid);
+        log.target_process = Some(proc_info.name);
+        log.after_value = Some(if restored_parts.is_empty() {
+            "no_op (state externally modified)".to_string()
+        } else {
+            restored_parts.join(", ")
+        });
+        Ok(log)
+    }
+
+    /// Terminates a process after verifying it is not protected or critical.
+    pub fn terminate_process(&self, pid: u32, actor: &str) -> Result<OperationLogEntry> {
+        let proc_info = self
+            .find_by_pid(pid)
+            .ok_or(OptimizerError::ProcessNotFound { pid })?;
+
+        validate_process_action(
+            proc_info.pid,
+            &proc_info.name,
+            proc_info.is_critical,
+            proc_info.pid == self.self_pid,
+            ProcessActionKind::Terminate,
+        )?;
+
+        self.platform.terminate_process(proc_info.identity)?;
+
+        let mut log = OperationLogEntry::new("process", "terminate", actor);
+        log.target_pid = Some(proc_info.pid);
+        log.target_process = Some(proc_info.name);
+        Ok(log)
+    }
+
+    /// Suspends threads of a non-protected process.
+    pub fn suspend_process(&self, pid: u32, actor: &str) -> Result<OperationLogEntry> {
+        let proc_info = self
+            .find_by_pid(pid)
+            .ok_or(OptimizerError::ProcessNotFound { pid })?;
+
+        validate_process_action(
+            proc_info.pid,
+            &proc_info.name,
+            proc_info.is_critical,
+            proc_info.pid == self.self_pid,
+            ProcessActionKind::Suspend,
+        )?;
+
+        self.platform.suspend_process(proc_info.identity)?;
+
+        let mut log = OperationLogEntry::new("process", "suspend", actor);
+        log.target_pid = Some(proc_info.pid);
+        log.target_process = Some(proc_info.name);
+        Ok(log)
+    }
+
+    /// Resumes threads of a suspended process.
+    pub fn resume_process(&self, pid: u32, actor: &str) -> Result<OperationLogEntry> {
+        let proc_info = self
+            .find_by_pid(pid)
+            .ok_or(OptimizerError::ProcessNotFound { pid })?;
+
+        validate_process_action(
+            proc_info.pid,
+            &proc_info.name,
+            proc_info.is_critical,
+            proc_info.pid == self.self_pid,
+            ProcessActionKind::Resume,
+        )?;
+
+        self.platform.resume_process(proc_info.identity)?;
+
+        let mut log = OperationLogEntry::new("process", "resume", actor);
+        log.target_pid = Some(proc_info.pid);
+        log.target_process = Some(proc_info.name);
+        Ok(log)
+    }
+
+    /// Opens the executable directory of a tracked process.
+    pub fn open_process_folder(&self, pid: u32) -> Result<()> {
+        let proc_info = self
+            .find_by_pid(pid)
+            .ok_or(OptimizerError::ProcessNotFound { pid })?;
+        let exe_path = proc_info.exe_path.ok_or_else(|| {
+            OptimizerError::AccessDenied {
+                target: format!("pid:{pid}"),
+                detail: "Executable path unavailable (insufficient permissions)".to_string(),
+            }
+        })?;
+        self.platform.open_process_folder(&exe_path)
+    }
+
+    /// Returns a copy of all currently tracked saved states for rollback inspection.
+    pub fn saved_states(&self) -> Vec<SavedProcessState> {
+        self.state.read().saved_states.values().cloned().collect()
+    }
+}
+
+fn process_meaningfully_changed(old: &ProcessInfo, new: &ProcessInfo) -> bool {
+    (old.cpu_usage_normalized_pct - new.cpu_usage_normalized_pct).abs() >= 0.05
+        || old.working_set_bytes != new.working_set_bytes
+        || old.private_bytes != new.private_bytes
+        || old.thread_count != new.thread_count
+        || old.handle_count != new.handle_count
+        || old.priority != new.priority
+        || old.cpu_sets != new.cpu_sets
+        || old.status != new.status
+        || old.managed_by_rule != new.managed_by_rule
+        || old.throttled_by_scheduler != new.throttled_by_scheduler
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use optimizer_core::{ProcessStatus, RawProcessSample};
+    use parking_lot::Mutex;
+
+    struct MockPlatform {
+        priorities: Mutex<HashMap<u32, PriorityClass>>,
+    }
+
+    impl MockPlatform {
+        fn new() -> Self {
+            let mut map = HashMap::new();
+            map.insert(5000, PriorityClass::Normal);
+            map.insert(600, PriorityClass::High);
+            Self {
+                priorities: Mutex::new(map),
+            }
+        }
+    }
+
+    impl ProcessPlatform for MockPlatform {
+        fn enumerate_processes(&self) -> Result<Vec<RawProcessSample>> {
+            let prios = self.priorities.lock();
+            Ok(vec![
+                RawProcessSample {
+                    identity: ProcessIdentity::new(5000, 12345),
+                    parent_pid: 100,
+                    name: "worker.exe".into(),
+                    exe_path: Some("C:\\Apps\\worker.exe".into()),
+                    start_time_unix_ms: Some(1_700_000_000_000),
+                    kernel_time_100ns: 1000,
+                    user_time_100ns: 2000,
+                    working_set_bytes: 50_000_000,
+                    peak_working_set_bytes: 60_000_000,
+                    private_bytes: 40_000_000,
+                    pagefile_usage_bytes: 40_000_000,
+                    thread_count: 4,
+                    handle_count: 100,
+                    priority: prios.get(&5000).copied(),
+                    cpu_sets: vec![],
+                    affinity_mask: Some(0xFF),
+                    username: Some("USER".into()),
+                    is_elevated: Some(false),
+                    is_critical: false,
+                    access_limited: false,
+                    status: ProcessStatus::Running,
+                },
+                RawProcessSample {
+                    identity: ProcessIdentity::new(600, 99999),
+                    parent_pid: 4,
+                    name: "lsass.exe".into(),
+                    exe_path: Some("C:\\Windows\\System32\\lsass.exe".into()),
+                    start_time_unix_ms: Some(1_700_000_000_000),
+                    kernel_time_100ns: 0,
+                    user_time_100ns: 0,
+                    working_set_bytes: 20_000_000,
+                    peak_working_set_bytes: 25_000_000,
+                    private_bytes: 15_000_000,
+                    pagefile_usage_bytes: 15_000_000,
+                    thread_count: 12,
+                    handle_count: 900,
+                    priority: prios.get(&600).copied(),
+                    cpu_sets: vec![],
+                    affinity_mask: None,
+                    username: Some("NT AUTHORITY\\SYSTEM".into()),
+                    is_elevated: Some(true),
+                    is_critical: true,
+                    access_limited: false,
+                    status: ProcessStatus::Running,
+                },
+            ])
+        }
+
+        fn get_priority(&self, identity: ProcessIdentity) -> Result<PriorityClass> {
+            self.priorities
+                .lock()
+                .get(&identity.pid)
+                .copied()
+                .ok_or(OptimizerError::ProcessNotFound { pid: identity.pid })
+        }
+
+        fn set_priority(
+            &self,
+            identity: ProcessIdentity,
+            priority: PriorityClass,
+        ) -> Result<PriorityClass> {
+            self.priorities.lock().insert(identity.pid, priority);
+            Ok(priority)
+        }
+
+        fn get_cpu_affinity(&self, _identity: ProcessIdentity) -> Result<CpuAffinityInfo> {
+            Ok(CpuAffinityInfo {
+                cpu_set_ids: vec![],
+                legacy_mask: Some(0xFF),
+                system_mask: Some(0xFF),
+                uses_cpu_sets: true,
+            })
+        }
+
+        fn set_cpu_sets(
+            &self,
+            _identity: ProcessIdentity,
+            cpu_set_ids: &[u32],
+        ) -> Result<CpuAffinityInfo> {
+            Ok(CpuAffinityInfo {
+                cpu_set_ids: cpu_set_ids.to_vec(),
+                legacy_mask: Some(0xFF),
+                system_mask: Some(0xFF),
+                uses_cpu_sets: true,
+            })
+        }
+
+        fn terminate_process(&self, _identity: ProcessIdentity) -> Result<()> {
+            Ok(())
+        }
+        fn suspend_process(&self, _identity: ProcessIdentity) -> Result<()> {
+            Ok(())
+        }
+        fn resume_process(&self, _identity: ProcessIdentity) -> Result<()> {
+            Ok(())
+        }
+        fn open_process_folder(&self, _exe_path: &str) -> Result<()> {
+            Ok(())
+        }
+        fn get_foreground_pid(&self) -> Option<u32> {
+            None
+        }
+        fn is_current_process_elevated(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn enforces_protection_realtime_confirmation_and_rollback() {
+        let plat = Arc::new(MockPlatform::new());
+        let mgr = ProcessManager::new(Arc::clone(&plat), 8);
+        let delta = mgr.refresh().expect("refresh");
+        assert!(delta.full_sync);
+        assert_eq!(delta.total_count, 2);
+
+        // Protected process blocked
+        assert!(mgr.terminate_process(600, "user").is_err());
+
+        // RealTime blocked without confirmation
+        assert!(mgr
+            .set_priority(5000, PriorityClass::RealTime, false, "manual", "user")
+            .is_err());
+
+        // Valid change & rollback
+        let (verified, _log, saved) = mgr
+            .set_priority(5000, PriorityClass::BelowNormal, false, "manual", "user")
+            .expect("set BelowNormal");
+        assert_eq!(verified, PriorityClass::BelowNormal);
+        assert!(saved.is_some());
+
+        let restore_log = mgr.restore_original(5000, "user").expect("restore");
+        assert!(restore_log.success);
+        assert_eq!(
+            plat.get_priority(ProcessIdentity::new(5000, 12345)).unwrap(),
+            PriorityClass::Normal
+        );
+    }
+}

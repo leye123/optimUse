@@ -1,0 +1,177 @@
+//! Native Windows UAC-elevated service lifecycle helper invoking the sibling
+//! `SystemOptimizerService.exe` binary via documented `ShellExecuteExW` (`"runas"`).
+//!
+//! Strictly accepts only typed allowlisted service actions — never arbitrary commands or PowerShell.
+
+use std::ffi::OsStr;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+
+use optimizer_common::{OptimizerError, Result};
+use optimizer_windows::handle::{map_win_error, OwnedHandle};
+use optimizer_windows::process::control::is_current_process_elevated;
+use serde::{Deserialize, Serialize};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+const SERVICE_EXE_NAME: &str = "SystemOptimizerService.exe";
+
+/// Strict allowlisted Windows Service management actions callable from the Settings UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceControlAction {
+    InstallAndStart,
+    Install,
+    Start,
+    Stop,
+    Uninstall,
+}
+
+/// Service account selection passed to `SystemOptimizerService.exe install --account ...`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceAccountChoice {
+    #[default]
+    LocalSystem,
+    LocalService,
+}
+
+impl ServiceAccountChoice {
+    fn cli_arg(self) -> &'static str {
+        match self {
+            Self::LocalSystem => "local-system",
+            Self::LocalService => "local-service",
+        }
+    }
+}
+
+/// Resolves the path of our sibling `SystemOptimizerService.exe` executable.
+pub fn locate_service_executable() -> Result<PathBuf> {
+    if let Ok(curr) = std::env::current_exe() {
+        if let Some(dir) = curr.parent() {
+            let sibling = dir.join(SERVICE_EXE_NAME);
+            if sibling.exists() {
+                return Ok(sibling);
+            }
+        }
+    }
+
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let installed = PathBuf::from(pf)
+            .join("RustSystemOptimizer")
+            .join(SERVICE_EXE_NAME);
+        if installed.exists() {
+            return Ok(installed);
+        }
+    }
+
+    Err(OptimizerError::ServiceError(format!(
+        "Cannot locate {SERVICE_EXE_NAME} next to SystemOptimizer.exe or under Program Files\\RustSystemOptimizer"
+    )))
+}
+
+/// Executes a strict service control action using `ShellExecuteExW` (`"runas"` if not already elevated).
+pub fn execute_service_action(
+    action: ServiceControlAction,
+    account: ServiceAccountChoice,
+) -> Result<()> {
+    let exe = locate_service_executable()?;
+    match action {
+        ServiceControlAction::InstallAndStart => {
+            run_service_helper(&exe, &format!("install --account {}", account.cli_arg()))?;
+            run_service_helper(&exe, "start")?;
+        }
+        ServiceControlAction::Install => {
+            run_service_helper(&exe, &format!("install --account {}", account.cli_arg()))?;
+        }
+        ServiceControlAction::Start => {
+            run_service_helper(&exe, "start")?;
+        }
+        ServiceControlAction::Stop => {
+            run_service_helper(&exe, "stop")?;
+        }
+        ServiceControlAction::Uninstall => {
+            run_service_helper(&exe, "uninstall")?;
+        }
+    }
+    Ok(())
+}
+
+fn run_service_helper(exe: &PathBuf, params: &str) -> Result<()> {
+    let verb = if is_current_process_elevated() {
+        "open"
+    } else {
+        "runas"
+    };
+
+    let verb_w = to_wide_null(verb);
+    let file_w = to_wide_null(&exe.to_string_lossy());
+    let params_w = to_wide_null(params);
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb_w.as_ptr()),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+
+    // SAFETY: All wide string buffers live across the synchronous `ShellExecuteExW` call
+    // and `cbSize` is initialized to the exact struct size.
+    if let Err(err) = unsafe { ShellExecuteExW(&mut info) } {
+        let win32_code = (err.code().0 as u32) & 0xFFFF;
+        if win32_code == ERROR_CANCELLED.0 {
+            return Err(OptimizerError::AccessDenied {
+                target: "Windows Service Control Manager".to_string(),
+                detail: "Administrator elevation (UAC) was cancelled by user".to_string(),
+            });
+        }
+        return Err(map_win_error("ShellExecuteExW(service_ctl)", params, err));
+    }
+
+    let Some(proc_handle) = OwnedHandle::from_raw(info.hProcess) else {
+        return Err(OptimizerError::ServiceError(
+            "Service helper process did not return a waitable handle".to_string(),
+        ));
+    };
+
+    // SAFETY: `proc_handle` is a valid owned process handle returned by `ShellExecuteExW`.
+    let wait = unsafe { WaitForSingleObject(proc_handle.as_raw(), 25_000) };
+    if wait == WAIT_TIMEOUT {
+        return Err(OptimizerError::Timeout(format!(
+            "Service control command '{params}' timed out after 25s"
+        )));
+    }
+    if wait != WAIT_OBJECT_0 {
+        return Err(OptimizerError::ServiceError(format!(
+            "Unexpected wait status {:?} running '{params}'",
+            wait
+        )));
+    }
+
+    let mut exit_code: u32 = 0;
+    // SAFETY: `proc_handle` is valid and the process has exited.
+    unsafe { GetExitCodeProcess(proc_handle.as_raw(), &mut exit_code) }
+        .map_err(|e| map_win_error("GetExitCodeProcess", params, e))?;
+
+    if exit_code != 0 {
+        return Err(OptimizerError::ServiceError(format!(
+            "SystemOptimizerService.exe '{params}' exited with code {exit_code}"
+        )));
+    }
+
+    Ok(())
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}

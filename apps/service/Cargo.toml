@@ -1,0 +1,28 @@
+[package]
+name = "optimizer-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "SystemOptimizerService"
+path = "src/main.rs"
+
+[dependencies]
+optimizer-common.workspace = true
+optimizer-core.workspace = true
+optimizer-windows.workspace = true
+optimizer-process.workspace = true
+optimizer-memory.workspace = true
+optimizer-monitor.workspace = true
+optimizer-rules.workspace = true
+optimizer-storage.workspace = true
+optimizer-ipc.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+windows-service.workspace = true

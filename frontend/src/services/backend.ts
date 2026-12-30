@@ -114,8 +114,8 @@ export const backend = {
     invoke<UpdateCheckResult>('check_for_updates', { githubRepo, includePrereleases }),
   downloadUpdate: (asset: UpdateAssetInfo) =>
     invoke<UpdateDownloadResult>('download_update', { asset }),
-  installDownloadedUpdate: (installerPath: string) =>
-    invoke<void>('install_downloaded_update', { installerPath }),
+  installDownloadedUpdate: (installerPath: string, silent = true) =>
+    invoke<void>('install_downloaded_update', { installerPath, silent }),
   openReleaseUrl: (url: string) => invoke<void>('open_release_url', { url }),
   openUpdatesFolder: () => invoke<void>('open_updates_folder'),
   relaunchAsAdmin: () => invoke<void>('relaunch_as_admin'),

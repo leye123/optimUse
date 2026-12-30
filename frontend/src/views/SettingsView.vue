@@ -357,6 +357,13 @@
                 <div style="font-size: 11px; margin-top: 4px; word-break: break-all" class="tabular-nums">
                   SHA-256: {{ appStore.downloadedUpdate.sha256 }}
                 </div>
+                <div style="font-size: 11px; margin-top: 2px; opacity: 0.85">
+                  {{ t.settings.updateTargetDir }}:
+                  {{
+                    appStore.downloadedUpdate.detected_install_dir ||
+                    t.settings.updateTargetDirDefault
+                  }}
+                </div>
               </n-alert>
 
               <n-space wrap>
@@ -373,9 +380,17 @@
                   v-if="appStore.downloadedUpdate"
                   type="success"
                   size="small"
-                  @click="confirmInstallUpdate"
+                  @click="confirmInstallUpdate(true)"
                 >
                   {{ t.settings.btnInstallNow }}
+                </n-button>
+                <n-button
+                  v-if="appStore.downloadedUpdate"
+                  size="small"
+                  secondary
+                  @click="confirmInstallUpdate(false)"
+                >
+                  {{ t.settings.btnInstallWizard }}
                 </n-button>
                 <n-button size="small" @click="openReleasesPage">
                   {{ t.settings.btnOpenReleases }}
@@ -511,7 +526,7 @@ async function handleDownloadUpdate() {
   }
 }
 
-function confirmInstallUpdate() {
+function confirmInstallUpdate(silent = true) {
   dialog.warning({
     title: t.value.settings.updateInstallConfirmTitle,
     content: t.value.settings.updateInstallConfirmDesc,
@@ -520,7 +535,7 @@ function confirmInstallUpdate() {
     onPositiveClick: async () => {
       try {
         message.info(t.value.settings.updateLaunchingMsg);
-        await appStore.installDownloadedUpdate();
+        await appStore.installDownloadedUpdate(silent);
       } catch (err) {
         message.error(String(err));
       }

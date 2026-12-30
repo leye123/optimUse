@@ -14,6 +14,7 @@ SetCompressor /SOLID lzma
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "Sections.nsh"
 
 ; --- Product Metadata ---
 !define APP_NAME "Rust System Optimizer"
@@ -121,12 +122,24 @@ LangString STR_DETAIL_UNREG_SVC ${LANG_SIMPCHINESE} "正在停止并卸载 RustS
 LangString STR_DETAIL_UNREG_SVC ${LANG_ENGLISH} "Stopping and unregistering RustSystemOptimizerService..."
 
 ; --- Helper: Ensure GUI executable is not locked before overwrite/delete ---
+; Automatically retries up to 30 times (~7.5s) so silent in-app updates cleanly wait
+; for the exiting SystemOptimizer.exe process to release its binary handle.
 !macro CHECK_GUI_UNLOCKED TARGET_FILE LABEL_ID
   retry_lock_${LABEL_ID}:
+  StrCpy $R9 0
+  wait_unlock_${LABEL_ID}:
   ${If} ${FileExists} "${TARGET_FILE}"
     ClearErrors
     FileOpen $0 "${TARGET_FILE}" a
     ${If} ${Errors}
+      IntOp $R9 $R9 + 1
+      ${If} $R9 < 30
+        Sleep 250
+        Goto wait_unlock_${LABEL_ID}
+      ${EndIf}
+      IfSilent 0 ask_retry_${LABEL_ID}
+        Abort
+      ask_retry_${LABEL_ID}:
       MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(STR_GUI_LOCKED)" IDRETRY retry_lock_${LABEL_ID}
       Abort
     ${Else}
@@ -134,27 +147,6 @@ LangString STR_DETAIL_UNREG_SVC ${LANG_ENGLISH} "Stopping and unregistering Rust
     ${EndIf}
   ${EndIf}
 !macroend
-
-; ============================================================================
-; Installer Init
-; ============================================================================
-Function .onInit
-  SetRegView 64
-  ${IfNot} ${RunningX64}
-    MessageBox MB_OK|MB_ICONSTOP "$(STR_ERR_64BIT)"
-    Abort
-  ${EndIf}
-
-  UserInfo::GetAccountType
-  Pop $0
-  ${If} $0 != "admin"
-    MessageBox MB_OK|MB_ICONSTOP "$(STR_ERR_ADMIN)"
-    Abort
-  ${EndIf}
-
-  ; Allow user to pick SimpChinese / English interactively (skipped in silent /S mode).
-  !insertmacro MUI_LANGDLL_DISPLAY
-FunctionEnd
 
 ; ============================================================================
 ; Section 1: Core Application & Docs (Required)
@@ -223,12 +215,17 @@ Section "$(STR_SEC_CORE)" SecCore
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoRepair" 1
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
+  ; Default optional component markers (overwritten to 1 if their sections run).
+  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "InstallService" 0
+  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "InstallDesktopShortcut" 0
 SectionEnd
 
 ; ============================================================================
 ; Section 2: Install & Start Windows Background Service (Recommended)
 ; ============================================================================
 Section "$(STR_SEC_SERVICE)" SecService
+  SetRegView 64
+  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "InstallService" 1
   DetailPrint "$(STR_DETAIL_REG_SVC)"
   ; Remove any stale SCM registration pointing to an old path (e.g. target\release), then install fresh.
   nsExec::ExecToLog '"$INSTDIR\${SERVICE_EXE}" uninstall'
@@ -244,6 +241,8 @@ SectionEnd
 ; Section 3: Desktop Shortcut
 ; ============================================================================
 Section "$(STR_SEC_DESKTOP)" SecDesktop
+  SetRegView 64
+  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "InstallDesktopShortcut" 1
   SetShellVarContext all
   CreateShortCut "$DESKTOP\$(STR_STARTMENU_APP).lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico" 0
 SectionEnd
@@ -254,6 +253,68 @@ SectionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecService} "$(STR_SEC_SERVICE_DESC)"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "$(STR_SEC_DESKTOP_DESC)"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+; ============================================================================
+; Installer Init & Silent Post-Install Relaunch (placed after Section IDs)
+; ============================================================================
+Function .onInit
+  SetRegView 64
+  ${IfNot} ${RunningX64}
+    IfSilent +2 0
+    MessageBox MB_OK|MB_ICONSTOP "$(STR_ERR_64BIT)"
+    Abort
+  ${EndIf}
+
+  UserInfo::GetAccountType
+  Pop $0
+  ${If} $0 != "admin"
+    IfSilent +2 0
+    MessageBox MB_OK|MB_ICONSTOP "$(STR_ERR_ADMIN)"
+    Abort
+  ${EndIf}
+
+  ; NSIS InstallDirRegKey runs in 32-bit registry view before SetRegView 64, so explicitly
+  ; load the previously registered 64-bit InstallLocation unless caller overrode /D=<dir>.
+  ${If} $INSTDIR == "$PROGRAMFILES64\RustSystemOptimizer"
+    ReadRegStr $0 HKLM "${UNINSTALL_REG_KEY}" "InstallLocation"
+    ${If} $0 != ""
+      StrCpy $INSTDIR $0
+    ${EndIf}
+  ${EndIf}
+
+  ; During silent in-place upgrades, honor the user's previous optional component selections
+  ; when explicitly recorded in the 64-bit uninstall registry key.
+  IfSilent 0 skip_silent_section_restore
+    ClearErrors
+    ReadRegDWORD $0 HKLM "${UNINSTALL_REG_KEY}" "InstallService"
+    ${IfNot} ${Errors}
+      ${If} $0 == 0
+        !insertmacro UnselectSection ${SecService}
+      ${EndIf}
+    ${EndIf}
+    ClearErrors
+    ReadRegDWORD $0 HKLM "${UNINSTALL_REG_KEY}" "InstallDesktopShortcut"
+    ${IfNot} ${Errors}
+      ${If} $0 == 0
+        !insertmacro UnselectSection ${SecDesktop}
+      ${EndIf}
+    ${EndIf}
+  skip_silent_section_restore:
+
+  ; Allow user to pick SimpChinese / English interactively (skipped in silent /S mode).
+  !insertmacro MUI_LANGDLL_DISPLAY
+FunctionEnd
+
+; Automatically relaunch the updated desktop GUI after silent in-app updates (/S /RELAUNCH).
+Function .onInstSuccess
+  IfSilent 0 done_relaunch
+    ${GetParameters} $R0
+    ClearErrors
+    ${GetOptions} $R0 "/RELAUNCH" $R1
+    IfErrors done_relaunch
+    Exec '"$INSTDIR\${APP_EXE}" --wait-prev'
+  done_relaunch:
+FunctionEnd
 
 ; ============================================================================
 ; Uninstaller Init & Section

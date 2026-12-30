@@ -409,21 +409,23 @@ pub async fn install_downloaded_update(
     app_handle: AppHandle,
     state: State<'_, Arc<AppState>>,
     installer_path: String,
+    silent: Option<bool>,
 ) -> CmdResult<()> {
     let updates_dir = state.updates_dir();
+    let silent_mode = silent.unwrap_or(true);
     tokio::task::spawn_blocking(move || {
-        updater::launch_downloaded_installer(&updates_dir, &installer_path)
+        updater::launch_downloaded_installer(&updates_dir, &installer_path, silent_mode)
     })
     .await
     .map_err(|e| format!("Installer launch task failed: {e}"))?
     .map_err(map_err)?;
 
-    // Exit the desktop GUI smoothly shortly after launching the installer so NSIS can replace
-    // SystemOptimizer.exe without hitting a running-binary lock.
+    // Exit the desktop GUI quickly after launching the installer so silent NSIS can replace
+    // SystemOptimizer.exe cleanly without hitting a running-binary lock.
     let state_clone = Arc::clone(&state);
     let app_clone = app_handle.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         state_clone.on_app_exit();
         app_clone.exit(0);
     });

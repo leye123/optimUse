@@ -424,6 +424,7 @@ export interface UpdateDownloadResult {
   sha256: string;
   expected_sha256: string | null;
   checksum_verified: boolean;
+  detected_install_dir?: string | null;
 }
 
 export interface PerformanceProfile {

@@ -13,11 +13,11 @@
 //! - Launches the verified installer strictly from the managed `updates` directory via documented
 //!   Win32 `ShellExecuteW` so Windows UAC prompts cleanly.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -31,8 +31,15 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use url::Url;
 use windows::core::PCWSTR;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+const UNINSTALL_REG_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustSystemOptimizer";
 
 /// Maximum permitted installer download size (512 MiB) to guard against runaway downloads.
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
@@ -132,6 +139,7 @@ pub struct UpdateDownloadResult {
     pub sha256: String,
     pub expected_sha256: Option<String>,
     pub checksum_verified: bool,
+    pub detected_install_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -721,12 +729,68 @@ pub async fn download_update_asset(
         sha256: actual_sha256,
         expected_sha256,
         checksum_verified,
+        detected_install_dir: detect_install_directory()
+            .map(|p| strip_extended_prefix(&p)),
     })
 }
 
+/// Resolves the existing installation folder so in-place updates overwrite it automatically
+/// without prompting the user to re-select a directory.
+pub fn detect_install_directory() -> Option<PathBuf> {
+    // 1. Prefer the live installed executable's own folder when running an installed copy
+    //    (contains Uninstall.exe, or sibling service binary outside Cargo target/).
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
+        let is_cargo_target =
+            dir_lower.ends_with(r"\target\release") || dir_lower.ends_with(r"\target\debug");
+        if dir.join("Uninstall.exe").exists()
+            || (!is_cargo_target && dir.join("SystemOptimizerService.exe").exists())
+        {
+            return Some(dir.to_path_buf());
+        }
+    }
+
+    // 2. Fallback to the 64-bit Windows Uninstall registry key written by our NSIS installer.
+    read_hklm_install_location().map(PathBuf::from)
+}
+
+/// Builds NSIS command-line switches for silent in-place updates (`/S /RELAUNCH /D=<dir>`)
+/// or pre-populated interactive installs (`/D=<dir>`).
+///
+/// Per NSIS specification, `/D=` MUST be the last switch and MUST NOT wrap `<dir>` in quotes
+/// (even when the path contains spaces).
+pub fn build_installer_launch_params(
+    installer_filename: &str,
+    install_dir: Option<&str>,
+    silent: bool,
+) -> Option<String> {
+    if !installer_filename.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+
+    let cleaned_dir = install_dir
+        .map(str::trim)
+        .map(|s| s.trim_matches('"').trim_end_matches(['\\', '/']))
+        .filter(|s| !s.is_empty() && !s.contains('\0'));
+
+    match (silent, cleaned_dir) {
+        (true, Some(dir)) => Some(format!("/S /RELAUNCH /D={dir}")),
+        (true, None) => Some("/S /RELAUNCH".to_string()),
+        (false, Some(dir)) => Some(format!("/D={dir}")),
+        (false, None) => None,
+    }
+}
+
 /// Launches a previously downloaded installer strictly contained inside `updates_dir` via Win32
-/// `ShellExecuteW`. The NSIS installer itself requests UAC elevation and handles service stop/start.
-pub fn launch_downloaded_installer(updates_dir: &Path, installer_path: &str) -> Result<()> {
+/// `ShellExecuteW`. When `silent` is true, passes `/S /RELAUNCH /D=<install_dir>` so NSIS updates
+/// silently in place, restarts the service, and automatically relaunches the updated GUI.
+pub fn launch_downloaded_installer(
+    updates_dir: &Path,
+    installer_path: &str,
+    silent: bool,
+) -> Result<()> {
     let canonical_dir = fs::canonicalize(updates_dir).map_err(|e| {
         OptimizerError::InvalidArgument(format!("Updates directory is not accessible: {e}"))
     })?;
@@ -748,10 +812,95 @@ pub fn launch_downloaded_installer(updates_dir: &Path, installer_path: &str) -> 
         .ok_or_else(|| OptimizerError::InvalidArgument("Invalid installer path".to_string()))?;
     let _ = sanitize_download_filename(file_name)?;
 
+    let install_dir = detect_install_directory().map(|p| strip_extended_prefix(&p));
+    let params = build_installer_launch_params(file_name, install_dir.as_deref(), silent);
+
     // Strip extended `\\?\` prefix for ShellExecuteW compatibility.
     let clean_file = strip_extended_prefix(&canonical_file);
     let clean_dir = strip_extended_prefix(&canonical_dir);
-    shell_execute_open(&clean_file, Some(&clean_dir))
+    shell_execute_open(&clean_file, params.as_deref(), Some(&clean_dir))
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an open registry key returned by `RegOpenKeyExW`.
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+fn read_hklm_install_location() -> Option<String> {
+    let subkey_w = to_wide_null(UNINSTALL_REG_SUBKEY);
+    let value_w = to_wide_null("InstallLocation");
+    let mut raw_key = HKEY::default();
+
+    // SAFETY: Null-terminated wide subkey; `KEY_WOW64_64KEY` reads the 64-bit Uninstall key explicitly.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut raw_key,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let key = RegKeyGuard(raw_key);
+
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut byte_len: u32 = 0;
+    // SAFETY: First call queries required byte size.
+    if unsafe {
+        RegQueryValueExW(
+            key.0,
+            PCWSTR(value_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut byte_len),
+        )
+    }
+    .is_err()
+        || !(2..=65_536).contains(&byte_len)
+        || (val_type != REG_SZ && val_type != REG_EXPAND_SZ)
+    {
+        return None;
+    }
+
+    let mut buf = vec![0u8; byte_len as usize];
+    // SAFETY: `buf` length matches `byte_len`.
+    if unsafe {
+        RegQueryValueExW(
+            key.0,
+            PCWSTR(value_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+
+    let wide: Vec<u16> = buf[..byte_len as usize]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .take_while(|&c| c != 0)
+        .collect();
+    let path_str = OsString::from_wide(&wide).to_string_lossy().trim().to_string();
+    if path_str.is_empty() || !Path::new(&path_str).exists() {
+        None
+    } else {
+        Some(path_str)
+    }
 }
 
 /// Opens a verified GitHub HTTPS URL in the user's default browser via Win32 `ShellExecuteW`.
@@ -768,14 +917,14 @@ pub fn open_github_release_url(raw_url: &str) -> Result<()> {
             detail: "Only HTTPS github.com URLs may be opened from the updater".to_string(),
         });
     }
-    shell_execute_open(parsed.as_str(), None)
+    shell_execute_open(parsed.as_str(), None, None)
 }
 
 /// Opens the local updates download folder in Windows Explorer.
 pub fn open_updates_folder(updates_dir: &Path) -> Result<()> {
     fs::create_dir_all(updates_dir)?;
     let clean = strip_extended_prefix(updates_dir);
-    shell_execute_open(&clean, None)
+    shell_execute_open(&clean, None, None)
 }
 
 fn strip_extended_prefix(path: &Path) -> String {
@@ -783,9 +932,10 @@ fn strip_extended_prefix(path: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
-fn shell_execute_open(target: &str, working_dir: Option<&str>) -> Result<()> {
+fn shell_execute_open(target: &str, params: Option<&str>, working_dir: Option<&str>) -> Result<()> {
     let verb_w = to_wide_null("open");
     let target_w = to_wide_null(target);
+    let params_w = params.map(to_wide_null);
     let dir_w = working_dir.map(to_wide_null);
 
     // SAFETY: All wide string buffers remain alive for the entire synchronous `ShellExecuteW` call.
@@ -795,7 +945,9 @@ fn shell_execute_open(target: &str, working_dir: Option<&str>) -> Result<()> {
             None,
             PCWSTR(verb_w.as_ptr()),
             PCWSTR(target_w.as_ptr()),
-            PCWSTR::null(),
+            params_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
             dir_w.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
             SW_SHOWNORMAL,
         )
@@ -916,6 +1068,37 @@ mod tests {
         assert!(sanitize_download_filename("../evil.exe").is_err());
         assert!(sanitize_download_filename("foo/bar.exe").is_err());
         assert!(sanitize_download_filename("script.ps1").is_err());
+    }
+
+    #[test]
+    fn builds_nsis_silent_and_wizard_launch_arguments() {
+        assert_eq!(
+            build_installer_launch_params(
+                "RustSystemOptimizer-0.2.1-x64-Setup.exe",
+                Some(r"D:\My Tools\RustSystemOptimizer\"),
+                true
+            )
+            .as_deref(),
+            Some(r"/S /RELAUNCH /D=D:\My Tools\RustSystemOptimizer")
+        );
+        assert_eq!(
+            build_installer_launch_params("RustSystemOptimizer-0.2.1-x64-Setup.exe", None, true)
+                .as_deref(),
+            Some("/S /RELAUNCH")
+        );
+        assert_eq!(
+            build_installer_launch_params(
+                "RustSystemOptimizer-0.2.1-x64-Setup.exe",
+                Some(r"C:\Program Files\RustSystemOptimizer"),
+                false
+            )
+            .as_deref(),
+            Some(r"/D=C:\Program Files\RustSystemOptimizer")
+        );
+        assert_eq!(
+            build_installer_launch_params("RustSystemOptimizer-0.2.1-x64.msi", Some(r"D:\App"), true),
+            None
+        );
     }
 
     #[test]

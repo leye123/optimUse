@@ -396,7 +396,10 @@ export const messages = {
       btnOpenReleases: '打开发布页',
       btnOpenUpdatesDir: '打开下载目录',
       btnDownloadUpdate: '下载安装包并校验',
-      btnInstallNow: '立即安装更新并退出',
+      btnInstallNow: '静默更新并自动重启',
+      btnInstallWizard: '向导模式安装',
+      updateTargetDir: '原地更新目录',
+      updateTargetDirDefault: '自动检测已安装目录（默认 Program Files）',
       updatePrivacyHint:
         '仅由桌面端通过 HTTPS 访问 GitHub Releases API，后台服务永不联网，不上传任何进程或系统数据。',
       updateUpToDate: '当前已是最新版本（v{version}）',
@@ -416,10 +419,10 @@ export const messages = {
       updatePhaseCompleted: '下载完成',
       updateDownloadReadyVerified: '安装包已就绪且 SHA-256 校验通过',
       updateDownloadReadyUnverified: '安装包已下载（该发布未提供 .sha256，已计算本地哈希供核对）',
-      updateInstallConfirmTitle: '确认安装新版本',
+      updateInstallConfirmTitle: '确认静默更新',
       updateInstallConfirmDesc:
-        '即将启动安装向导并自动退出当前桌面界面，以便安装程序安全替换文件并平滑重启后台服务。确定继续吗？',
-      updateLaunchingMsg: '正在启动安装程序，桌面端即将退出...',
+        '即将原地静默覆盖更新（无需重选文件夹），更新过程会弹出一次 UAC 管理员确认，自动退出旧界面、更新后台服务并在完成后自动重启新版客户端。确定继续吗？',
+      updateLaunchingMsg: '正在启动静默更新，请允许 UAC 授权，更新完成后将自动重启新版...',
       updateDownloadOk: '安装包下载并校验完成',
     },
     common: {
@@ -828,7 +831,10 @@ export const messages = {
       btnOpenReleases: 'Open Releases Page',
       btnOpenUpdatesDir: 'Open Downloads Folder',
       btnDownloadUpdate: 'Download & Verify Installer',
-      btnInstallNow: 'Install Update & Exit',
+      btnInstallNow: 'Silent Update & Restart',
+      btnInstallWizard: 'Interactive Wizard',
+      updateTargetDir: 'In-place Target Folder',
+      updateTargetDirDefault: 'Auto-detected install folder (default Program Files)',
       updatePrivacyHint:
         'Only the desktop GUI contacts GitHub Releases API over HTTPS. The background service never connects to the internet, and zero process or telemetry data is uploaded.',
       updateUpToDate: 'You are up to date (v{version}).',
@@ -848,10 +854,10 @@ export const messages = {
       updatePhaseCompleted: 'Download complete',
       updateDownloadReadyVerified: 'Installer ready and SHA-256 verified',
       updateDownloadReadyUnverified: 'Installer downloaded (no remote .sha256 published; local hash computed below)',
-      updateInstallConfirmTitle: 'Install Update Now',
+      updateInstallConfirmTitle: 'Confirm Silent In-Place Update',
       updateInstallConfirmDesc:
-        'The verified Windows Setup wizard will launch and this GUI will exit cleanly so files and the background service can upgrade smoothly. Continue?',
-      updateLaunchingMsg: 'Launching Setup wizard, closing GUI...',
+        'The verified installer will update your existing install folder silently without re-selecting paths (one UAC prompt is required), upgrade the background service, and automatically relaunch the updated GUI. Continue?',
+      updateLaunchingMsg: 'Starting silent update — approve UAC and the new version will relaunch automatically...',
       updateDownloadOk: 'Update installer downloaded and verified',
     },
     common: {

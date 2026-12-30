@@ -183,9 +183,9 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  async function installDownloadedUpdate(): Promise<void> {
+  async function installDownloadedUpdate(silent = true): Promise<void> {
     if (!isTauriRuntime() || !downloadedUpdate.value) return;
-    await backend.installDownloadedUpdate(downloadedUpdate.value.file_path);
+    await backend.installDownloadedUpdate(downloadedUpdate.value.file_path, silent);
   }
 
   async function refreshServiceStatus() {

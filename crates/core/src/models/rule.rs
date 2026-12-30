@@ -8,8 +8,10 @@ use crate::models::process::PriorityClass;
 /// How a rule identifies matching target processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum MatchingMode {
     /// Case-insensitive exact process image name (default, safest).
+    #[default]
     ExactName,
     /// Case-insensitive exact full executable file path.
     FullPath,
@@ -20,11 +22,6 @@ pub enum MatchingMode {
     ParentChild,
 }
 
-impl Default for MatchingMode {
-    fn default() -> Self {
-        Self::ExactName
-    }
-}
 
 /// Optional conditional trigger constraints before a rule executes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -18,5 +18,5 @@ pub use protocol::{
     IpcCommand, IpcRequest, IpcResponse, DEFAULT_PIPE_NAME, IPC_PROTOCOL_VERSION,
     MAX_IPC_MESSAGE_BYTES,
 };
-pub use security::ClientIdentity;
+pub use security::{is_trusted_desktop_client, ClientIdentity};
 pub use server::{IpcHandler, IpcServer};

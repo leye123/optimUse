@@ -2,6 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6.svg)](https://github.com/leye123/optimUse)
+[![Windows CI](https://github.com/leye123/optimUse/actions/workflows/ci.yml/badge.svg)](https://github.com/leye123/optimUse/actions/workflows/ci.yml)
 
 一款基于 **Rust + Win32 原生 API + Tauri 2 + Vue 3 + TypeScript** 开发的 Windows 10 / 11 x64 系统资源管理与性能优化软件。
 
@@ -15,9 +16,9 @@
 - **双可执行架构（GUI + Windows Service）**：
   - `SystemOptimizer.exe`：基于 Tauri 2 + Vue 3 + Naive UI + ECharts 的现代桌面客户端，支持系统托盘与后台最小化。
   - `SystemOptimizerService.exe`：基于 `windows-service` 的独立 Windows 后台服务，支持 GUI 退出后持续执行规则与动态调度；未安装服务时 GUI 会自动降级至用户态本地独立模式运行。
-- **安全版本化 Named Pipe IPC**：受保护的 SDDL DACL + 内核级 `PIPE_REJECT_REMOTE_CLIENTS` + 客户端 PID/Token 身份校验 + 严格白名单命令枚举 + 4 MiB 帧长限制 + 请求 UUID 与超时重连。
-- **进程管理与多核 CPU Sets**：基于 `ProcessIdentity(pid, creation_time_100ns)` 彻底规避 PID 重用；支持 `SetPriorityClass` 写后回读确认、`GetSystemCpuSetInformation` / `SetProcessDefaultCpuSets`（支持 >64 逻辑处理器与 Intel 混合架构 P-Core/E-Core 识别）以及一键恢复原始配置。
-- **独立动态 CPU 调度器（类 ProBalance）**：完整状态机（`Normal -> CandidateObserved -> Throttled -> Cooldown`），支持系统负载与恢复迟滞、前台窗口保护、白名单、冷却时间，**默认开启 Dry Run 预览模式**。
+- **安全版本化 Named Pipe IPC 与逐命令权限隔离**：受保护 SDDL DACL + 内核级 `PIPE_REJECT_REMOTE_CLIENTS` + 客户端 PID/Session/Windows SID/提权校验 + `PermissionLevel` 命令级授权（普通用户仅限只读与同 SID 非提权进程，全局配置与高权限目标强制管理员客户端）+ 前台 PID 来源/会话/限流强校验 + 越权审计落库。
+- **进程管理、精确线程状态与多核 CPU Sets**：基于 `ProcessIdentity(pid, creation_time_100ns)` 彻底规避 PID 重用；所有采样间隔、持续时长与冷却期均采用单调时钟（`MonotonicClock`），不受系统校时跳变影响；`Suspend`/`Resume` 返回结构化线程级结果（明确区分完全成功/部分成功/跳过）；支持 `SetPriorityClass` 写后回读、`GetSystemCpuSetInformation` / `SetProcessDefaultCpuSets`（支持 >64 逻辑处理器与 Intel 混合架构 P-Core/E-Core 识别）以及一键恢复原始配置。
+- **独立动态 CPU 调度器（类 ProBalance）与指标健康保护**：完整状态机（`Normal -> CandidateObserved -> Throttled -> Cooldown`），支持系统负载与恢复迟滞、前台窗口保护、白名单、冷却时间，**默认开启 Dry Run 预览模式**；结合 `MetricStatus<T>` 在监控缺失或陈旧时自动暂停调度决策。
 - **透明安全的内存管理**：严格区分 Physical、Working Set、Private Bytes、Commit、Pagefile、System Cache 与 Kernel Pool；第一版仅使用公开 API（`GlobalMemoryStatusEx`、`GetPerformanceInfo`、`GetProcessMemoryInfo`、`EmptyWorkingSet`），拒绝使用未公开 Native API 修改全局页面列表；自动清理默认关闭且仅作用于用户明确允许的非系统进程。
 - **SQLite 持久化与批量写入**：版本化表迁移、异步批量事务写入（避免每秒高频单条提交）、自动过期数据清理与 JSON / CSV 导出。
 - **安全的在线版本更新**：默认关闭联网自动检查，由用户按需触发或在设置中开启；仅通过桌面客户端访问 GitHub Releases API（后台服务不联网），自动匹配 Windows x64 安装包与 `.sha256` 校验文件，下载后强制校验 SHA-256 哈希再拉起安装向导。
@@ -28,12 +29,15 @@
 
 ```text
 .
+├── .github/workflows/ci.yml        # Windows CI（Clippy -D warnings、Rust 测试、Vitest、Release 构建）
 ├── Cargo.toml                      # Cargo Workspace 清单
+├── CHANGELOG.md                    # 版本变更记录
+├── LICENSE                         # MIT 开源协议
 ├── apps/
 │   ├── desktop/src-tauri/          # Tauri 2 桌面应用后端 (SystemOptimizer.exe)
-│   └── service/                    # Windows 后台服务 (SystemOptimizerService.exe)
+│   └── service/src/runtime/        # Windows 后台服务模块化运行时 (authorization/foreground/loops/dispatcher)
 ├── crates/
-│   ├── common/                     # 统一错误类型、AppConfig、路径、日志轮转、关键进程保护名单
+│   ├── common/                     # 统一错误类型、MonotonicClock、AppConfig、路径、日志轮转、关键进程保护名单
 │   ├── core/                       # 领域模型、平台抽象 Trait、规则匹配与冲突检测、动态调度状态机
 │   ├── windows-platform/           # 原生 Win32 API 封装与 RAII OwnedHandle
 │   ├── process-manager/            # 进程监控、多核 CPU % 差值计算、差量更新、回滚记录
@@ -119,7 +123,7 @@ cargo build --release --workspace
 powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
 ```
 
-生成的独立安装包位于 `target\installer\RustSystemOptimizer-0.1.0-x64-Setup.exe`（附 `.sha256` 校验文件），支持：
+生成的独立安装包位于 `target\installer\RustSystemOptimizer-0.2.0-x64-Setup.exe`（版本号自动从 `Cargo.toml` 读取，附 `.sha256` 校验文件），支持：
 - 中/英文双语向导、自定义安装目录、开始菜单与桌面快捷方式；
 - 可选自动注册并启动 `RustSystemOptimizerService` 后台服务（覆盖升级时自动安全停止旧服务并迁移配置）；
 - 注册至 Windows「设置 → 应用」列表，支持完整一键卸载并可选择是否保留或清除规则/历史数据库；
@@ -185,17 +189,19 @@ powershell -ExecutionPolicy Bypass -File .\installer\uninstall.ps1
 
 ## 运行测试
 
-运行全部单元测试与真实 Windows API / Named Pipe / 服务端到端集成测试：
+运行全部单元测试、严格 Clippy 检查与真实 Windows API / Named Pipe / 权限隔离集成测试：
 
 ```powershell
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-前端 TypeScript 类型检查与构建验证：
+前端 TypeScript 类型检查、Vitest 单元测试与构建验证：
 
 ```powershell
 cd frontend
 npm run typecheck
+npm run test
 npm run build
 ```
 
@@ -218,6 +224,7 @@ npm run build
 
 ## 深入文档
 
+- [版本变更记录 (CHANGELOG)](CHANGELOG.md)
 - [架构设计文档](docs/ARCHITECTURE.md)
 - [Windows API 实现与权限说明](docs/WINDOWS_API.md)
 - [用户操作手册](docs/USER_MANUAL.md)

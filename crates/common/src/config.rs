@@ -318,11 +318,16 @@ mod tests {
             "rso_cfg_test_{}.json",
             std::process::id()
         ));
-        let mut cfg = AppConfig::default();
-        cfg.process_refresh_interval_ms = 50; // too low -> should clamp to 250
-        cfg.dynamic_scheduler.system_cpu_high_pct = 80.0;
-        cfg.dynamic_scheduler.system_cpu_restore_pct = 90.0; // higher than high -> clamps to 75.0
-        cfg.language = "invalid".into();
+        let cfg = AppConfig {
+            process_refresh_interval_ms: 50, // too low -> should clamp to 250
+            language: "invalid".into(),
+            dynamic_scheduler: DynamicSchedulerSettings {
+                system_cpu_high_pct: 80.0,
+                system_cpu_restore_pct: 90.0, // higher than high -> clamps to 75.0
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         cfg.save_to_file(&tmp).expect("save config");
         let loaded = AppConfig::load_from_file(&tmp).expect("load config");

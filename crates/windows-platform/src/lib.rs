@@ -24,7 +24,7 @@ use optimizer_common::Result;
 use optimizer_core::{
     CpuAffinityInfo, CpuSetInfo, DiskInfo, MemoryPlatform, PowerPlanInfo, PowerPlatform,
     PriorityClass, ProcessIdentity, ProcessMemorySnapshot, ProcessPlatform, RawProcessSample,
-    SystemMemoryInfo, SystemPlatform, SystemStaticInfo,
+    SystemMemoryInfo, SystemPlatform, SystemStaticInfo, ThreadOperationResult,
 };
 
 /// Concrete Windows Win32 implementation of all platform abstraction traits.
@@ -70,11 +70,11 @@ impl ProcessPlatform for WindowsPlatform {
         process::control::terminate_process(identity)
     }
 
-    fn suspend_process(&self, identity: ProcessIdentity) -> Result<()> {
+    fn suspend_process(&self, identity: ProcessIdentity) -> Result<ThreadOperationResult> {
         process::control::suspend_process(identity)
     }
 
-    fn resume_process(&self, identity: ProcessIdentity) -> Result<()> {
+    fn resume_process(&self, identity: ProcessIdentity) -> Result<ThreadOperationResult> {
         process::control::resume_process(identity)
     }
 

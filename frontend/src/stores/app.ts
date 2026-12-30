@@ -73,7 +73,7 @@ export const useAppStore = defineStore('app', () => {
   const config = ref<AppConfig>(defaultConfig());
   const serviceStatus = ref<ServiceStatusInfo | null>(null);
   const staticInfo = ref<SystemStaticInfo | null>(null);
-  const appVersion = ref('0.1.0');
+  const appVersion = ref('0.2.0');
   const initialized = ref(false);
 
   // Online update state
@@ -92,7 +92,7 @@ export const useAppStore = defineStore('app', () => {
         backend.getAppConfig(),
         backend.getServiceStatus(),
         backend.getSystemStaticInfo(),
-        backend.getAppVersion().catch(() => '0.1.0'),
+        backend.getAppVersion().catch(() => '0.2.0'),
       ]);
       config.value = {
         ...defaultConfig(),

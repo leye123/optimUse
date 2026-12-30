@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use optimizer_common::{OptimizerError, Result};
-use optimizer_core::ProcessIdentity;
+use optimizer_core::{OperationStatus, ProcessIdentity, ThreadOperationResult};
 
 use crate::handle::{map_win_error, open_process_verified, OwnedHandle};
 
@@ -40,18 +40,23 @@ pub fn terminate_process(identity: ProcessIdentity) -> Result<()> {
 }
 
 /// Suspends all accessible threads belonging to the verified target process using
-/// documented Toolhelp32 + `SuspendThread` APIs (no undocumented NtSuspendProcess).
-pub fn suspend_process(identity: ProcessIdentity) -> Result<()> {
+/// documented Toolhelp32 + `SuspendThread` APIs (no undocumented NtSuspendProcess),
+/// returning exact per-thread success/failure counts so partial failures are never hidden.
+pub fn suspend_process(identity: ProcessIdentity) -> Result<ThreadOperationResult> {
     toggle_process_threads(identity, true)
 }
 
-/// Resumes all accessible threads belonging to the verified target process using
-/// documented Toolhelp32 + `ResumeThread` APIs.
-pub fn resume_process(identity: ProcessIdentity) -> Result<()> {
+/// Resumes suspended threads belonging to the verified target process using
+/// documented Toolhelp32 + `ResumeThread` APIs, distinguishing threads that were already running
+/// (`prev_suspend_count == 0` -> `skipped`) from threads genuinely resumed (`succeeded`).
+pub fn resume_process(identity: ProcessIdentity) -> Result<ThreadOperationResult> {
     toggle_process_threads(identity, false)
 }
 
-fn toggle_process_threads(identity: ProcessIdentity, suspend: bool) -> Result<()> {
+fn toggle_process_threads(
+    identity: ProcessIdentity,
+    suspend: bool,
+) -> Result<ThreadOperationResult> {
     // Verify process still exists and PID wasn't reused before enumerating threads.
     let _proc_guard = open_process_verified(identity, PROCESS_QUERY_LIMITED_INFORMATION)?;
 
@@ -81,35 +86,46 @@ fn toggle_process_threads(identity: ProcessIdentity, suspend: bool) -> Result<()
         return Err(OptimizerError::ProcessNotFound { pid: identity.pid });
     }
 
-    let mut affected = 0usize;
+    let mut total_threads = 0usize;
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
     let mut last_err: Option<OptimizerError> = None;
 
     loop {
         if entry.th32OwnerProcessID == identity.pid {
+            total_threads += 1;
             // SAFETY: Opens thread with THREAD_SUSPEND_RESUME, immediately wrapped in `OwnedHandle`.
             match unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) } {
                 Ok(raw_thread) => {
                     if let Some(th) = OwnedHandle::from_raw(raw_thread) {
                         // SAFETY: Valid thread handle with THREAD_SUSPEND_RESUME.
-                        let res = unsafe {
+                        let prev_count = unsafe {
                             if suspend {
                                 SuspendThread(th.as_raw())
                             } else {
                                 ResumeThread(th.as_raw())
                             }
                         };
-                        if res != u32::MAX {
-                            affected += 1;
-                        } else {
+                        if prev_count == u32::MAX {
+                            failed += 1;
                             last_err = Some(map_win_error(
                                 if suspend { "SuspendThread" } else { "ResumeThread" },
                                 &format!("tid:{}", entry.th32ThreadID),
                                 windows::core::Error::from_thread(),
                             ));
+                        } else if !suspend && prev_count == 0 {
+                            // Thread was already running (suspend count 0); do not misreport as resumed.
+                            skipped += 1;
+                        } else {
+                            succeeded += 1;
                         }
+                    } else {
+                        failed += 1;
                     }
                 }
                 Err(e) => {
+                    failed += 1;
                     last_err = Some(map_win_error(
                         "OpenThread",
                         &format!("tid:{}", entry.th32ThreadID),
@@ -125,14 +141,41 @@ fn toggle_process_threads(identity: ProcessIdentity, suspend: bool) -> Result<()
         }
     }
 
-    if affected == 0 {
+    if total_threads == 0 {
+        return Err(OptimizerError::ProcessNotFound { pid: identity.pid });
+    }
+
+    if succeeded == 0 && skipped == 0 {
         if let Some(err) = last_err {
             return Err(err);
         }
         return Err(OptimizerError::ProcessNotFound { pid: identity.pid });
     }
 
-    Ok(())
+    let complete = failed == 0;
+    let status = if complete {
+        OperationStatus::Success
+    } else {
+        OperationStatus::PartialSuccess
+    };
+    let error_summary = if failed > 0 {
+        Some(match last_err {
+            Some(err) => format!("{failed}/{total_threads} threads failed (last error: {err})"),
+            None => format!("{failed}/{total_threads} threads failed"),
+        })
+    } else {
+        None
+    };
+
+    Ok(ThreadOperationResult {
+        total_threads,
+        succeeded,
+        failed,
+        skipped,
+        complete,
+        status,
+        error_summary,
+    })
 }
 
 /// Opens Windows File Explorer selecting the given executable path via `ShellExecuteW`.

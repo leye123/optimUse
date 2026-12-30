@@ -3,11 +3,12 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use optimizer_common::Result;
 use optimizer_core::{
-    CoreUsage, CpuCoreEfficiency, DiskInfo, MemoryPlatform, ProcessInfo, SystemHistoryPoint,
-    SystemPlatform, SystemSnapshot, SystemStaticInfo, TopProcessSummary,
+    CoreUsage, CpuCoreEfficiency, DiskInfo, MemoryPlatform, MetricStatus, ProcessInfo,
+    SystemHistoryPoint, SystemPlatform, SystemSnapshot, SystemStaticInfo, TopProcessSummary,
 };
 use parking_lot::Mutex;
 use sysinfo::{CpuRefreshKind, Disks, RefreshKind, System};
@@ -42,6 +43,8 @@ struct MonitorInner {
     static_info: SystemStaticInfo,
     history: VecDeque<SystemHistoryPoint>,
     last_snapshot: Option<SystemSnapshot>,
+    last_collected_at: Option<Instant>,
+    last_error: Option<String>,
 }
 
 /// Separate lightweight system monitor decoupled from process enumeration (Section 11).
@@ -71,6 +74,8 @@ impl<S: SystemPlatform, M: MemoryPlatform> SystemMonitor<S, M> {
                 static_info,
                 history: VecDeque::with_capacity(MAX_IN_MEMORY_HISTORY),
                 last_snapshot: None,
+                last_collected_at: None,
+                last_error: None,
             }),
         })
     }
@@ -86,7 +91,13 @@ impl<S: SystemPlatform, M: MemoryPlatform> SystemMonitor<S, M> {
         processes: &[ProcessInfo],
         flags: &MonitorAutomationFlags,
     ) -> Result<SystemSnapshot> {
-        let memory = self.mem_platform.query_system_memory()?;
+        let memory = match self.mem_platform.query_system_memory() {
+            Ok(m) => m,
+            Err(err) => {
+                self.inner.lock().last_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
         let uptime_secs = self.sys_platform.system_uptime_secs();
         let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -177,7 +188,7 @@ impl<S: SystemPlatform, M: MemoryPlatform> SystemMonitor<S, M> {
             .collect();
 
         let mut by_mem: Vec<&ProcessInfo> = processes.iter().collect();
-        by_mem.sort_by(|a, b| b.working_set_bytes.cmp(&a.working_set_bytes));
+        by_mem.sort_by_key(|p| std::cmp::Reverse(p.working_set_bytes));
         let top_memory_processes = by_mem
             .into_iter()
             .take(5)
@@ -193,6 +204,8 @@ impl<S: SystemPlatform, M: MemoryPlatform> SystemMonitor<S, M> {
         let snapshot = SystemSnapshot {
             timestamp_ms: now_ms,
             total_cpu_usage_pct,
+            cpu_metric_healthy: true,
+            cpu_metric_status: Some(MetricStatus::Valid(total_cpu_usage_pct)),
             cpu_frequency_mhz,
             per_core_usage,
             memory: memory.clone(),
@@ -220,8 +233,35 @@ impl<S: SystemPlatform, M: MemoryPlatform> SystemMonitor<S, M> {
             process_count: processes.len() as u32,
         });
         guard.last_snapshot = Some(snapshot.clone());
+        guard.last_collected_at = Some(Instant::now());
+        guard.last_error = None;
 
         Ok(snapshot)
+    }
+
+    /// Returns explicit health status of the most recent system CPU reading using a monotonic
+    /// staleness check so missing or stale samples never masquerade as `0.0%` CPU idle.
+    pub fn cpu_metric_status(&self, max_stale: Duration) -> MetricStatus<f32> {
+        let guard = self.inner.lock();
+        if let Some(ref err) = guard.last_error {
+            return MetricStatus::Error(err.clone());
+        }
+        let (Some(snap), Some(collected_at)) = (&guard.last_snapshot, guard.last_collected_at)
+        else {
+            return MetricStatus::Unavailable;
+        };
+        if collected_at.elapsed() > max_stale {
+            return MetricStatus::Stale;
+        }
+        if !snap.total_cpu_usage_pct.is_finite() {
+            return MetricStatus::Error("Non-finite CPU percentage".to_string());
+        }
+        MetricStatus::Valid(snap.total_cpu_usage_pct)
+    }
+
+    /// Records an external monitoring collection error so consumers immediately see `MetricStatus::Error`.
+    pub fn record_collection_error(&self, err: impl Into<String>) {
+        self.inner.lock().last_error = Some(err.into());
     }
 
     /// Returns the most recent collected `SystemSnapshot`.
@@ -305,11 +345,33 @@ mod tests {
     #[test]
     fn collects_unified_snapshot_and_history() {
         let monitor = SystemMonitor::new(Arc::new(MockSys), Arc::new(MockMem)).expect("init");
+        // Before first collection, status must be Unavailable (never 0% Valid!)
+        assert_eq!(
+            monitor.cpu_metric_status(Duration::from_secs(5)),
+            MetricStatus::Unavailable
+        );
+
         let snap = monitor
             .collect_snapshot(&[], &MonitorAutomationFlags::default())
             .expect("collect");
         assert_eq!(snap.uptime_secs, 3600);
         assert!((snap.memory.memory_load_pct - 50.0).abs() < 0.01);
+        assert!(snap.cpu_metric_healthy);
         assert_eq!(monitor.recent_history().len(), 1);
+        assert!(monitor.cpu_metric_status(Duration::from_secs(5)).is_valid());
+
+        // Zero max_stale triggers Stale detection cleanly after a brief tick
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            monitor.cpu_metric_status(Duration::from_millis(1)),
+            MetricStatus::Stale
+        );
+
+        // Explicit error state surfaces as Error instead of 0%
+        monitor.record_collection_error("WMI/PDH unavailable");
+        assert!(matches!(
+            monitor.cpu_metric_status(Duration::from_secs(5)),
+            MetricStatus::Error(_)
+        ));
     }
 }

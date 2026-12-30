@@ -167,5 +167,23 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
             .map_err(|e| OptimizerError::StorageError(format!("Commit migration v2 failed: {e}")))?;
     }
 
+    if current_version < 3 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| OptimizerError::StorageError(format!("Begin migration v3 failed: {e}")))?;
+
+        tx.execute_batch("ALTER TABLE operation_logs ADD COLUMN status TEXT;")
+            .map_err(|e| OptimizerError::StorageError(format!("Migration v3 DDL failed: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![3i64, chrono::Utc::now().timestamp_millis()],
+        )
+        .map_err(|e| OptimizerError::StorageError(format!("Record migration v3 failed: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| OptimizerError::StorageError(format!("Commit migration v3 failed: {e}")))?;
+    }
+
     Ok(())
 }

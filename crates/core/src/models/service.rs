@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::models::process::OperationStatus;
+
 /// Live operational status of the background Windows Service and IPC link.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatusInfo {
@@ -23,6 +25,16 @@ pub struct ServiceStatusInfo {
     /// True when the interactive GUI is actively reporting foreground window PID to Session 0 service.
     #[serde(default)]
     pub foreground_pid_synced: bool,
+    /// True when system CPU telemetry is fresh and valid (false when stale/unavailable/error).
+    #[serde(default = "default_true")]
+    pub monitor_healthy: bool,
+    /// Optional human-readable warning when telemetry is degraded or stale.
+    #[serde(default)]
+    pub monitor_status_detail: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Audit log record persisted in SQLite `operation_logs` and rendered in the Logs view.
@@ -39,6 +51,8 @@ pub struct OperationLogEntry {
     pub before_value: Option<String>,
     pub after_value: Option<String>,
     pub success: bool,
+    #[serde(default)]
+    pub status: Option<OperationStatus>,
     pub dry_run: bool,
     pub error_message: Option<String>,
     /// Who initiated the action: `"user"`, `"rule_engine"`, `"dynamic_scheduler"`, `"auto_memory"`, `"ipc_client"`.
@@ -61,6 +75,7 @@ impl OperationLogEntry {
             before_value: None,
             after_value: None,
             success: true,
+            status: Some(OperationStatus::Success),
             dry_run: false,
             error_message: None,
             actor: actor.into(),

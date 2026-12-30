@@ -403,13 +403,10 @@ pub async fn check_for_updates(
                 .header("X-GitHub-Api-Version", "2022-11-28")
                 .send()
                 .await
-            {
-                if list_resp.status().is_success() {
-                    if let Ok(items) = list_resp.json::<Vec<GitHubRelease>>().await {
+                && list_resp.status().is_success()
+                    && let Ok(items) = list_resp.json::<Vec<GitHubRelease>>().await {
                         has_prerelease_only = items.iter().any(|r| !r.draft && r.prerelease);
                     }
-                }
-            }
             return Ok(UpdateCheckResult {
                 status: UpdateCheckStatus::NoReleasePublished,
                 current_version: current_str.to_string(),
@@ -622,14 +619,13 @@ pub async fn download_update_asset(
     let total_bytes = resp
         .content_length()
         .or_else(|| (asset.size_bytes > 0).then_some(asset.size_bytes));
-    if let Some(total) = total_bytes {
-        if total > MAX_INSTALLER_BYTES {
+    if let Some(total) = total_bytes
+        && total > MAX_INSTALLER_BYTES {
             return Err(OptimizerError::InvalidArgument(format!(
                 "Remote installer Content-Length {} exceeds safety cap",
                 total
             )));
         }
-    }
 
     let mut file = fs::File::create(&part_path)?;
     let mut hasher = Sha256::new();

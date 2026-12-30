@@ -480,7 +480,7 @@ async fn run_ab_benchmark() -> anyhow::Result<()> {
         real_app_recs.iter().filter(|r| r.success).count()
     );
     let mut top_real = real_app_recs.clone();
-    top_real.sort_by(|a, b| b.reclaimed_working_set_bytes.cmp(&a.reclaimed_working_set_bytes));
+    top_real.sort_by_key(|a| std::cmp::Reverse(a.reclaimed_working_set_bytes));
     for item in top_real.iter().take(10) {
         println!(
             "    - {} (PID {}): {:.1} MiB -> {:.1} MiB (trimmed {:.1} MiB, ok={})",

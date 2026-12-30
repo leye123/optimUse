@@ -145,6 +145,30 @@ pub enum ProcessStatus {
     Unknown,
 }
 
+/// Fine-grained outcome status for OS operations (distinguishes partial success, access denied, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationStatus {
+    Success,
+    PartialSuccess,
+    Failed,
+    Unsupported,
+    AccessDenied,
+    ProcessExited,
+}
+
+/// Detailed per-thread execution outcome for process suspend/resume operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadOperationResult {
+    pub total_threads: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub complete: bool,
+    pub status: OperationStatus,
+    pub error_summary: Option<String>,
+}
+
 /// Raw per-tick OS snapshot collected for one process by the platform layer.
 #[derive(Debug, Clone)]
 pub struct RawProcessSample {
@@ -165,6 +189,8 @@ pub struct RawProcessSample {
     pub cpu_sets: Vec<u32>,
     pub affinity_mask: Option<u64>,
     pub username: Option<String>,
+    pub user_sid: Option<String>,
+    pub session_id: Option<u32>,
     pub is_elevated: Option<bool>,
     pub is_critical: bool,
     pub access_limited: bool,
@@ -194,6 +220,10 @@ pub struct ProcessInfo {
     pub cpu_sets: Vec<u32>,
     pub affinity_mask: Option<u64>,
     pub username: Option<String>,
+    #[serde(default)]
+    pub user_sid: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<u32>,
     pub is_elevated: Option<bool>,
     pub is_critical: bool,
     pub is_protected: bool,

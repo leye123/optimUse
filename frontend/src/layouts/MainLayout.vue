@@ -77,6 +77,26 @@
             }}
           </n-tag>
 
+          <n-tag
+            v-if="appStore.serviceStatus?.monitor_healthy === false"
+            size="small"
+            round
+            type="error"
+          >
+            {{ t.status.monitorDegraded }}
+          </n-tag>
+
+          <n-button
+            v-if="appStore.serviceStatus && !appStore.serviceStatus.is_elevated"
+            size="tiny"
+            quaternary
+            type="warning"
+            :loading="relaunchingAdmin"
+            @click="handleRelaunchAdmin"
+          >
+            {{ t.status.relaunchAdmin }}
+          </n-button>
+
           <n-button
             v-if="appStore.updateResult?.status === 'update_available'"
             size="tiny"
@@ -205,6 +225,7 @@ onUnmounted(() => {
 
 const collapsed = ref(false);
 const reconnecting = ref(false);
+const relaunchingAdmin = ref(false);
 
 const activeKey = computed(() => String(route.name || 'dashboard'));
 
@@ -237,6 +258,17 @@ async function handleReconnect() {
     }
   } finally {
     reconnecting.value = false;
+  }
+}
+
+async function handleRelaunchAdmin() {
+  relaunchingAdmin.value = true;
+  try {
+    await backend.relaunchAsAdmin();
+  } catch (err) {
+    message.error(String(err));
+  } finally {
+    relaunchingAdmin.value = false;
   }
 }
 </script>

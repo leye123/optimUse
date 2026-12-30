@@ -447,3 +447,23 @@ pub async fn open_updates_folder(state: State<'_, Arc<AppState>>) -> CmdResult<(
         .map_err(|e| format!("Explorer open task failed: {e}"))?
         .map_err(map_err)
 }
+
+#[tauri::command]
+pub async fn relaunch_as_admin(
+    app_handle: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<()> {
+    tokio::task::spawn_blocking(crate::service_ctl::relaunch_gui_as_admin)
+        .await
+        .map_err(|e| format!("Admin relaunch task failed: {e}"))?
+        .map_err(map_err)?;
+
+    let state_clone = Arc::clone(&state);
+    let app_clone = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        state_clone.on_app_exit();
+        app_clone.exit(0);
+    });
+    Ok(())
+}

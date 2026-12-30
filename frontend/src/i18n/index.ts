@@ -2,7 +2,7 @@ import { computed } from 'vue';
 import { useAppStore } from '@/stores/app';
 import type { MatchingMode, ProcessStatus } from '@/types/api';
 
-const messages = {
+export const messages = {
   'zh-CN': {
     appName: 'Rust 系统优化工具',
     brandTitle: '系统优化工具',
@@ -25,6 +25,8 @@ const messages = {
       schedulerActive: '动态调度运行中',
       fgSynced: '前台焦点已同步',
       updateAvailable: '发现新版本',
+      relaunchAdmin: '以管理员重启',
+      monitorDegraded: '监控数据异常（调度已暂停）',
       active: '已启用',
       inactive: '未启用',
       on: '开',
@@ -135,7 +137,9 @@ const messages = {
       msgCpuSetsApplied: 'CPU Sets 已应用并验证',
       msgRestored: '已恢复原始配置',
       msgSuspended: '已暂停进程',
+      msgPartialSuspend: '仅部分线程暂停成功',
       msgResumed: '已恢复进程',
+      msgPartialResume: '仅部分线程恢复成功',
       msgTerminated: '已终止进程',
       msgCleanSuccess: '工作集清理完成',
       msgCleanFailed: '工作集清理失败',
@@ -318,6 +322,7 @@ const messages = {
       catPerfMode: '性能模式',
       catService: '后台服务',
       catWatchdog: 'Watchdog',
+      catIpc: 'IPC 权限审计',
       searchPlaceholder: '搜索进程名、PID、动作或错误信息...',
       refresh: '刷新日志',
       exportCsv: '导出 CSV',
@@ -330,6 +335,8 @@ const messages = {
       result: '执行结果',
       actor: '触发来源',
       dryRunTag: '预览 (DRY RUN)',
+      partialSuccessTag: '部分成功',
+      accessDeniedTag: '权限拒绝',
       msgCsvExported: 'CSV 日志已导出',
       msgJsonExported: 'JSON 数据已导出',
     },
@@ -450,6 +457,8 @@ const messages = {
       schedulerActive: 'Scheduler Active',
       fgSynced: 'Foreground Synced',
       updateAvailable: 'Update Available',
+      relaunchAdmin: 'Relaunch as Admin',
+      monitorDegraded: 'Monitor Degraded (Scheduler Paused)',
       active: 'Enabled',
       inactive: 'Disabled',
       on: 'ON',
@@ -560,7 +569,9 @@ const messages = {
       msgCpuSetsApplied: 'CPU Sets applied and verified',
       msgRestored: 'Original attributes restored',
       msgSuspended: 'Process suspended',
+      msgPartialSuspend: 'Only partially suspended',
       msgResumed: 'Process resumed',
+      msgPartialResume: 'Only partially resumed',
       msgTerminated: 'Process terminated',
       msgCleanSuccess: 'Working set trimmed',
       msgCleanFailed: 'Working set clean failed',
@@ -743,6 +754,7 @@ const messages = {
       catPerfMode: 'Performance Mode',
       catService: 'Service',
       catWatchdog: 'Watchdog',
+      catIpc: 'IPC Auth Audit',
       searchPlaceholder: 'Search process, PID, action, or error...',
       refresh: 'Refresh',
       exportCsv: 'Export CSV',
@@ -755,6 +767,8 @@ const messages = {
       result: 'Result',
       actor: 'Actor',
       dryRunTag: 'DRY RUN',
+      partialSuccessTag: 'Partial',
+      accessDeniedTag: 'Denied',
       msgCsvExported: 'CSV logs exported',
       msgJsonExported: 'JSON exported successfully',
     },
@@ -905,6 +919,8 @@ export function useI18n() {
         return t.value.logs.catService;
       case 'watchdog':
         return t.value.logs.catWatchdog;
+      case 'ipc':
+        return t.value.logs.catIpc;
       default:
         return cat;
     }

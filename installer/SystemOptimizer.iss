@@ -5,8 +5,8 @@
 ; Then compile with: iscc installer\SystemOptimizer.iss
 
 #define MyAppName "Rust System Optimizer"
-#define MyAppVersion "0.1.0"
-#define MyAppPublisher "Rust System Optimizer Contributors"
+#define MyAppVersion "0.2.0"
+#define MyAppPublisher "leye123 & Rust System Optimizer Contributors"
 #define MyAppExeName "SystemOptimizer.exe"
 #define MyServiceExeName "SystemOptimizerService.exe"
 
@@ -38,6 +38,7 @@ Name: "installservice"; Description: "Install and start background Windows Servi
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\{#MyServiceExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\USER_MANUAL.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 

@@ -11,8 +11,8 @@ use std::sync::Arc;
 use optimizer_common::DynamicSchedulerSettings;
 use optimizer_core::{
     detect_rule_conflicts, find_matching_rules, DynamicCpuScheduler, DynamicSchedulerSnapshot,
-    MemoryPlatform, OperationLogEntry, PowerPlatform, PriorityClass, ProcessIdentity, ProcessInfo,
-    ProcessPlatform, ProcessRule, RuleConflict, SavedProcessState, SchedulerAction,
+    MemoryPlatform, MetricStatus, OperationLogEntry, PowerPlatform, PriorityClass, ProcessIdentity,
+    ProcessInfo, ProcessPlatform, ProcessRule, RuleConflict, SavedProcessState, SchedulerAction,
     SchedulerProcessSample,
 };
 use optimizer_memory::MemoryManager;
@@ -41,10 +41,10 @@ struct EngineInner {
     rules: Vec<ProcessRule>,
     /// Keyed by `(ProcessIdentity, rule_id)` for idempotent execution and process-restart re-application.
     applied: HashMap<(ProcessIdentity, String), AppliedRuleRecord>,
-    /// Tracks when a process first satisfied a rule's sustained condition.
-    condition_since: HashMap<(ProcessIdentity, String), i64>,
-    /// Tracks last execution time per `(ProcessIdentity, rule_id)` for cooldown enforcement.
-    last_executed_ms: HashMap<(ProcessIdentity, String), i64>,
+    /// Tracks when a process first satisfied a rule's sustained condition (monotonic ms).
+    condition_since_mono_ms: HashMap<(ProcessIdentity, String), u64>,
+    /// Tracks last execution time per `(ProcessIdentity, rule_id)` for cooldown enforcement (monotonic ms).
+    last_executed_mono_ms: HashMap<(ProcessIdentity, String), u64>,
     /// Tracks power plan changed by a rule so it can be restored when the process exits.
     active_power_override: Option<ActivePowerOverride>,
     scheduler: DynamicCpuScheduler,
@@ -69,8 +69,8 @@ impl RuleEngine {
             inner: Mutex::new(EngineInner {
                 rules: Vec::new(),
                 applied: HashMap::new(),
-                condition_since: HashMap::new(),
-                last_executed_ms: HashMap::new(),
+                condition_since_mono_ms: HashMap::new(),
+                last_executed_mono_ms: HashMap::new(),
                 active_power_override: None,
                 scheduler: DynamicCpuScheduler::new(),
             }),
@@ -104,7 +104,7 @@ impl RuleEngine {
                     false
                 }
             });
-            g.condition_since
+            g.condition_since_mono_ms
                 .retain(|(_, rid), _| enabled_ids.contains(rid));
             removed
         };
@@ -112,27 +112,20 @@ impl RuleEngine {
         for rec in to_restore {
             let mut restored_fields = Vec::new();
 
-            if let (Some(orig), Some(applied)) = (rec.original_priority, rec.applied_priority) {
-                if let Ok(curr) = platform.get_priority(rec.identity) {
-                    if curr == applied {
-                        if let Ok(verified) = platform.set_priority(rec.identity, orig) {
+            if let (Some(orig), Some(applied)) = (rec.original_priority, rec.applied_priority)
+                && let Ok(curr) = platform.get_priority(rec.identity)
+                    && curr == applied
+                        && let Ok(verified) = platform.set_priority(rec.identity, orig) {
                             restored_fields.push(format!("priority->{}", verified.as_str()));
                         }
-                    }
-                }
-            }
 
             if let (Some(orig_sets), Some(applied_sets)) =
                 (&rec.original_cpu_sets, &rec.applied_cpu_sets)
-            {
-                if let Ok(curr) = platform.get_cpu_affinity(rec.identity) {
-                    if curr.cpu_set_ids == *applied_sets {
-                        if let Ok(verified) = platform.set_cpu_sets(rec.identity, orig_sets) {
+                && let Ok(curr) = platform.get_cpu_affinity(rec.identity)
+                    && curr.cpu_set_ids == *applied_sets
+                        && let Ok(verified) = platform.set_cpu_sets(rec.identity, orig_sets) {
                             restored_fields.push(format!("cpu_sets->{:?}", verified.cpu_set_ids));
                         }
-                    }
-                }
-            }
 
             process_mgr.set_process_annotations(rec.identity, None, false);
 
@@ -167,13 +160,13 @@ impl RuleEngine {
         self.inner.lock().scheduler.snapshot(settings)
     }
 
-    /// Evaluates one periodic tick of automated rules + dynamic CPU load scheduling.
-    /// Returns audit operation logs and newly saved rollback process states for persistence.
+    /// Evaluates one periodic tick of automated rules + dynamic CPU load scheduling
+    /// using strictly monotonic `mono_ms` and explicit `MetricStatus<f32>` system CPU health.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_tick<P, M, W>(
         &self,
-        now_ms: i64,
-        system_cpu_pct: f32,
+        mono_ms: u64,
+        system_cpu: &MetricStatus<f32>,
         processes: &[ProcessInfo],
         rules_auto_apply: bool,
         scheduler_settings: &DynamicSchedulerSettings,
@@ -200,8 +193,10 @@ impl RuleEngine {
         let power_to_restore = {
             let mut g = self.inner.lock();
             g.applied.retain(|(id, _), _| live_ids.contains(id));
-            g.condition_since.retain(|(id, _), _| live_ids.contains(id));
-            g.last_executed_ms.retain(|(id, _), _| live_ids.contains(id));
+            g.condition_since_mono_ms
+                .retain(|(id, _), _| live_ids.contains(id));
+            g.last_executed_mono_ms
+                .retain(|(id, _), _| live_ids.contains(id));
 
             if let Some(ov) = &g.active_power_override {
                 if !live_ids.contains(&ov.trigger_identity) {
@@ -250,14 +245,14 @@ impl RuleEngine {
                 // Check conditional constraints & duration.
                 let is_fg = foreground_pid.map(|fg| fg == proc_info.pid).unwrap_or(false);
                 if !condition_satisfied(proc_info, &rule.condition, is_fg) {
-                    self.inner.lock().condition_since.remove(&key);
+                    self.inner.lock().condition_since_mono_ms.remove(&key);
                     continue;
                 }
 
                 if rule.condition.duration_secs > 0 {
                     let mut g = self.inner.lock();
-                    let since = *g.condition_since.entry(key.clone()).or_insert(now_ms);
-                    if now_ms - since < (rule.condition.duration_secs as i64) * 1000 {
+                    let since = *g.condition_since_mono_ms.entry(key.clone()).or_insert(mono_ms);
+                    if mono_ms.saturating_sub(since) < rule.condition.duration_secs.saturating_mul(1000) {
                         continue;
                     }
                 }
@@ -267,9 +262,9 @@ impl RuleEngine {
                     let g = self.inner.lock();
                     let already_applied = g.applied.contains_key(&key);
                     let in_cooldown = g
-                        .last_executed_ms
+                        .last_executed_mono_ms
                         .get(&key)
-                        .map(|&ts| now_ms - ts < (rule.cooldown_secs as i64) * 1000)
+                        .map(|&ts| mono_ms.saturating_sub(ts) < rule.cooldown_secs.saturating_mul(1000))
                         .unwrap_or(false);
 
                     // For static priority/CPU sets rules, once applied to this ProcessIdentity,
@@ -289,8 +284,8 @@ impl RuleEngine {
                 let mut did_anything = false;
 
                 // Apply priority if configured and differs from current OS value.
-                if let Some(target_prio) = rule.priority {
-                    if !target_prio.is_dangerous() && proc_info.priority != Some(target_prio) {
+                if let Some(target_prio) = rule.priority
+                    && !target_prio.is_dangerous() && proc_info.priority != Some(target_prio) {
                         original_priority = proc_info.priority;
                         match process_mgr.set_priority(
                             proc_info.pid,
@@ -323,11 +318,10 @@ impl RuleEngine {
                             }
                         }
                     }
-                }
 
                 // Apply CPU Sets if configured and differs from current OS value.
-                if let Some(target_sets) = &rule.cpu_sets {
-                    if !target_sets.is_empty() && proc_info.cpu_sets != *target_sets {
+                if let Some(target_sets) = &rule.cpu_sets
+                    && !target_sets.is_empty() && proc_info.cpu_sets != *target_sets {
                         original_cpu_sets = Some(proc_info.cpu_sets.clone());
                         match process_mgr.set_cpu_sets(
                             proc_info.pid,
@@ -359,7 +353,6 @@ impl RuleEngine {
                             }
                         }
                     }
-                }
 
                 // Optional working set cleaning triggered by rule.
                 if rule.memory_cleaning_enabled {
@@ -386,9 +379,9 @@ impl RuleEngine {
                         .as_ref()
                         .map(|ov| ov.rule_id == rule.rule_id)
                         .unwrap_or(false);
-                    if !already_set {
-                        if let Ok(prev_guid) = power_platform.get_active_power_plan() {
-                            if !prev_guid.eq_ignore_ascii_case(target_guid) {
+                    if !already_set
+                        && let Ok(prev_guid) = power_platform.get_active_power_plan()
+                            && !prev_guid.eq_ignore_ascii_case(target_guid) {
                                 let mut log = OperationLogEntry::new(
                                     "rule",
                                     format!("rule_power_plan ({})", rule.rule_name),
@@ -417,14 +410,12 @@ impl RuleEngine {
                                 }
                                 logs.push(log);
                             }
-                        }
-                    }
                 }
 
                 // Record rule application state (even if OS state already matched desired config,
                 // so we remain idempotent and mark process as rule-managed).
                 let mut g = self.inner.lock();
-                g.last_executed_ms.insert(key.clone(), now_ms);
+                g.last_executed_mono_ms.insert(key.clone(), mono_ms);
                 g.applied.entry(key).or_insert_with(|| AppliedRuleRecord {
                     rule_name: rule.rule_name.clone(),
                     identity: proc_info.identity,
@@ -460,8 +451,8 @@ impl RuleEngine {
             .collect();
 
         let actions = self.inner.lock().scheduler.evaluate(
-            now_ms,
-            system_cpu_pct,
+            mono_ms,
+            system_cpu,
             foreground_pid,
             self.self_pid,
             &samples,
@@ -525,12 +516,11 @@ impl RuleEngine {
                     log.after_value = Some(format!("{} ({reason})", restore_priority.as_str()));
                     log.dry_run = dry_run;
 
-                    if !dry_run {
-                        if let Err(err) = platform.set_priority(identity, restore_priority) {
+                    if !dry_run
+                        && let Err(err) = platform.set_priority(identity, restore_priority) {
                             log.success = false;
                             log.error_message = Some(err.to_string());
                         }
-                    }
 
                     process_mgr.set_process_annotations(identity, None, false);
                     logs.push(log);
@@ -550,16 +540,14 @@ fn condition_satisfied(
     if cond.only_when_background && is_foreground {
         return false;
     }
-    if let Some(min_cpu) = cond.min_cpu_pct {
-        if proc_info.cpu_usage_normalized_pct < min_cpu {
+    if let Some(min_cpu) = cond.min_cpu_pct
+        && proc_info.cpu_usage_normalized_pct < min_cpu {
             return false;
         }
-    }
-    if let Some(min_mem_mb) = cond.min_memory_mb {
-        if proc_info.working_set_bytes < min_mem_mb.saturating_mul(1024 * 1024) {
+    if let Some(min_mem_mb) = cond.min_memory_mb
+        && proc_info.working_set_bytes < min_mem_mb.saturating_mul(1024 * 1024) {
             return false;
         }
-    }
     true
 }
 
@@ -614,6 +602,8 @@ mod tests {
                 cpu_sets: vec![],
                 affinity_mask: Some(0xFF),
                 username: Some("USER".into()),
+                user_sid: Some("S-1-5-21-1000-1001".into()),
+                session_id: Some(1),
                 is_elevated: Some(false),
                 is_critical: false,
                 access_limited: false,
@@ -654,11 +644,33 @@ mod tests {
         fn terminate_process(&self, _id: ProcessIdentity) -> optimizer_common::Result<()> {
             Ok(())
         }
-        fn suspend_process(&self, _id: ProcessIdentity) -> optimizer_common::Result<()> {
-            Ok(())
+        fn suspend_process(
+            &self,
+            _id: ProcessIdentity,
+        ) -> optimizer_common::Result<optimizer_core::ThreadOperationResult> {
+            Ok(optimizer_core::ThreadOperationResult {
+                total_threads: 1,
+                succeeded: 1,
+                failed: 0,
+                skipped: 0,
+                complete: true,
+                status: optimizer_core::OperationStatus::Success,
+                error_summary: None,
+            })
         }
-        fn resume_process(&self, _id: ProcessIdentity) -> optimizer_common::Result<()> {
-            Ok(())
+        fn resume_process(
+            &self,
+            _id: ProcessIdentity,
+        ) -> optimizer_common::Result<optimizer_core::ThreadOperationResult> {
+            Ok(optimizer_core::ThreadOperationResult {
+                total_threads: 1,
+                succeeded: 1,
+                failed: 0,
+                skipped: 0,
+                complete: true,
+                status: optimizer_core::OperationStatus::Success,
+                error_summary: None,
+            })
         }
         fn open_process_folder(&self, _exe: &str) -> optimizer_common::Result<()> {
             Ok(())
@@ -724,7 +736,7 @@ mod tests {
         let procs = proc_mgr.list_processes();
         let (logs1, _) = engine.evaluate_tick(
             1000,
-            30.0,
+            &MetricStatus::Valid(30.0),
             &procs,
             true,
             &DynamicSchedulerSettings::default(),
@@ -742,7 +754,7 @@ mod tests {
         let procs2 = proc_mgr.list_processes();
         let (logs2, _) = engine.evaluate_tick(
             2000,
-            30.0,
+            &MetricStatus::Valid(30.0),
             &procs2,
             true,
             &DynamicSchedulerSettings::default(),
@@ -760,7 +772,7 @@ mod tests {
         let procs3 = proc_mgr.list_processes();
         let (logs3, _) = engine.evaluate_tick(
             3000,
-            30.0,
+            &MetricStatus::Valid(30.0),
             &procs3,
             true,
             &DynamicSchedulerSettings::default(),

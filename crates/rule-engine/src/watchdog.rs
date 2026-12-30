@@ -56,10 +56,12 @@ impl WatchdogExecutor {
         self.inner.lock().recent_alerts.iter().cloned().collect()
     }
 
-    /// Evaluates active Watchdog rules and executes configured actions for newly fired triggers.
+    /// Evaluates active Watchdog rules using monotonic `mono_ms` for durations/cooldowns
+    /// and wall-clock `wall_ms` strictly for alert display timestamps.
     pub fn evaluate_tick<P: ProcessPlatform, M: MemoryPlatform>(
         &self,
-        now_ms: i64,
+        mono_ms: u64,
+        wall_ms: i64,
         processes: &[ProcessInfo],
         process_mgr: &ProcessManager<P>,
         memory_mgr: &MemoryManager<M>,
@@ -67,7 +69,7 @@ impl WatchdogExecutor {
         let triggers = {
             let mut g = self.inner.lock();
             let rules = g.rules.clone();
-            g.evaluator.evaluate(now_ms, &rules, processes, self.self_pid)
+            g.evaluator.evaluate(mono_ms, &rules, processes, self.self_pid)
         };
 
         let mut alerts = Vec::with_capacity(triggers.len());
@@ -148,8 +150,8 @@ impl WatchdogExecutor {
                         action_parts.push(res.error.unwrap_or_else(|| "WS trim failed".into()));
                     }
 
-                    if let Some(curr) = proc_info.priority {
-                        if let Some(stepped) = curr.conservative_throttle_target() {
+                    if let Some(curr) = proc_info.priority
+                        && let Some(stepped) = curr.conservative_throttle_target() {
                             match process_mgr.set_priority(
                                 proc_info.pid,
                                 stepped,
@@ -169,7 +171,6 @@ impl WatchdogExecutor {
                                 }
                             }
                         }
-                    }
                 }
             }
 
@@ -191,7 +192,7 @@ impl WatchdogExecutor {
                 action: rule.action,
                 action_result: action_result.clone(),
                 success: ok,
-                timestamp_ms: now_ms,
+                timestamp_ms: wall_ms,
             };
 
             let mut log = OperationLogEntry::new("watchdog", format!("watchdog: {}", rule.name), "watchdog");

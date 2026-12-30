@@ -8,14 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use optimizer_common::{AppConfig, AppPaths, OptimizerError, Result};
+use optimizer_common::{utc_now_ms, AppConfig, AppPaths, MonotonicClock, OptimizerError, Result};
 use optimizer_core::{
     rules::validate_rule, validate_watchdog_rule, AdvancedMemoryCapabilities,
     BulkWorkingSetCleanResult, CpuAffinityInfo, DynamicSchedulerSnapshot, MemoryHistoryPoint,
-    OperationLogEntry, PerformanceProfile, PowerPlanInfo, PowerPlatform, PriorityClass,
-    ProcessDeltaUpdate, ProcessDetail, ProcessIdentity, ProcessInfo, ProcessPlatform, ProcessRule,
-    RuleConflict, ServiceStatusInfo, SystemHistoryPoint, SystemMemoryInfo, SystemPlatform,
-    SystemSnapshot, SystemStaticInfo, WatchdogAlertEvent, WatchdogRule, WorkingSetCleanResult,
+    MetricStatus, OperationLogEntry, PerformanceProfile, PowerPlanInfo, PowerPlatform,
+    PriorityClass, ProcessDeltaUpdate, ProcessDetail, ProcessIdentity, ProcessInfo,
+    ProcessPlatform, ProcessRule, RuleConflict, ServiceStatusInfo, SystemHistoryPoint,
+    SystemMemoryInfo, SystemPlatform, SystemSnapshot, SystemStaticInfo, WatchdogAlertEvent,
+    WatchdogRule, WorkingSetCleanResult,
 };
 use optimizer_ipc::{IpcClient, IpcCommand, DEFAULT_PIPE_NAME};
 use optimizer_memory::MemoryManager;
@@ -36,6 +37,7 @@ const SERVICE_NAME: &str = "RustSystemOptimizerService";
 pub struct LocalEngine {
     paths: AppPaths,
     started_at: Instant,
+    clock: MonotonicClock,
     pub platform: Arc<WindowsPlatform>,
     pub process_mgr: Arc<ProcessManager<WindowsPlatform>>,
     pub memory_mgr: Arc<MemoryManager<WindowsPlatform>>,
@@ -92,6 +94,7 @@ impl LocalEngine {
         Ok(Self {
             paths,
             started_at: Instant::now(),
+            clock: MonotonicClock::new(),
             platform,
             process_mgr,
             memory_mgr,
@@ -109,7 +112,8 @@ impl LocalEngine {
         let delta = self.process_mgr.refresh().ok();
         let procs = self.process_mgr.list_processes();
         let cfg = self.config.read().clone();
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mono_ms = self.clock.now_ms();
+        let wall_ms = utc_now_ms();
 
         let flags = MonitorAutomationFlags {
             active_performance_mode: self.mode_controller.active_mode_id(),
@@ -119,53 +123,70 @@ impl LocalEngine {
             auto_memory_clean_enabled: cfg.auto_memory_clean.enabled,
         };
 
-        let snapshot = self.system_monitor.collect_snapshot(&procs, &flags).ok();
+        let snapshot = match self.system_monitor.collect_snapshot(&procs, &flags) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                self.system_monitor.record_collection_error(err.to_string());
+                None
+            }
+        };
+
+        let max_stale = Duration::from_millis(
+            cfg.system_refresh_interval_ms
+                .saturating_mul(4)
+                .clamp(5_000, 30_000),
+        );
+        let cpu_metric = self.system_monitor.cpu_metric_status(max_stale);
+
+        let (rule_logs, saved_states) = self.rule_engine.evaluate_tick(
+            mono_ms,
+            &cpu_metric,
+            &procs,
+            cfg.rules_auto_apply,
+            &cfg.dynamic_scheduler,
+            None,
+            &self.platform,
+            &self.platform,
+            &self.process_mgr,
+            &self.memory_mgr,
+        );
+        for s in saved_states {
+            let _ = self.storage.save_process_state(&s);
+        }
+        for l in rule_logs {
+            self.batch_buffer.push_log(l);
+        }
+
+        let (_wd_alerts, wd_logs, wd_saved) = self.watchdog.evaluate_tick(
+            mono_ms,
+            wall_ms,
+            &procs,
+            &self.process_mgr,
+            &self.memory_mgr,
+        );
+        for s in wd_saved {
+            let _ = self.storage.save_process_state(&s);
+        }
+        for l in wd_logs {
+            self.batch_buffer.push_log(l);
+        }
+
+        let (mode_logs, mode_saved) = self.mode_controller.tick(
+            &procs,
+            &self.platform,
+            &self.platform,
+            &self.process_mgr,
+        );
+        for s in mode_saved {
+            let _ = self.storage.save_process_state(&s);
+        }
+        for l in mode_logs {
+            self.batch_buffer.push_log(l);
+        }
 
         if let Some(snap) = &snapshot {
-            let (rule_logs, saved_states) = self.rule_engine.evaluate_tick(
-                now_ms,
-                snap.total_cpu_usage_pct,
-                &procs,
-                cfg.rules_auto_apply,
-                &cfg.dynamic_scheduler,
-                None,
-                &self.platform,
-                &self.platform,
-                &self.process_mgr,
-                &self.memory_mgr,
-            );
-            for s in saved_states {
-                let _ = self.storage.save_process_state(&s);
-            }
-            for l in rule_logs {
-                self.batch_buffer.push_log(l);
-            }
-
-            let (_wd_alerts, wd_logs, wd_saved) =
-                self.watchdog
-                    .evaluate_tick(now_ms, &procs, &self.process_mgr, &self.memory_mgr);
-            for s in wd_saved {
-                let _ = self.storage.save_process_state(&s);
-            }
-            for l in wd_logs {
-                self.batch_buffer.push_log(l);
-            }
-
-            let (mode_logs, mode_saved) = self.mode_controller.tick(
-                &procs,
-                &self.platform,
-                &self.platform,
-                &self.process_mgr,
-            );
-            for s in mode_saved {
-                let _ = self.storage.save_process_state(&s);
-            }
-            for l in mode_logs {
-                self.batch_buffer.push_log(l);
-            }
-
             let clean_results = self.memory_mgr.tick_auto_clean(
-                snap.timestamp_ms,
+                mono_ms,
                 &snap.memory,
                 &procs,
                 &cfg.auto_memory_clean,
@@ -342,11 +363,17 @@ impl AppState {
     // ---------- Unified Backend Operations (IPC -> Local Fallback) ----------
 
     pub async fn get_service_status(&self) -> Result<ServiceStatusInfo> {
+        let client_elevated = self.local.platform.is_current_process_elevated();
         if let Some(res) = self
             .try_ipc::<ServiceStatusInfo>(IpcCommand::GetServiceStatus, Value::Null)
             .await
         {
-            return res;
+            return res.map(|mut status| {
+                // Report the interactive GUI client's real elevation so users accurately know
+                // whether admin-only service mutations require relaunching GUI as Administrator.
+                status.is_elevated = client_elevated;
+                status
+            });
         }
         let (installed, running) = query_scm_brief();
         let cfg = self.local.config.read().clone();
@@ -354,13 +381,25 @@ impl AppState {
             .local
             .rule_engine
             .scheduler_snapshot(&cfg.dynamic_scheduler);
+        let max_stale = Duration::from_millis(
+            cfg.system_refresh_interval_ms
+                .saturating_mul(4)
+                .clamp(5_000, 30_000),
+        );
+        let cpu_status = self.local.system_monitor.cpu_metric_status(max_stale);
+        let monitor_detail = match &cpu_status {
+            MetricStatus::Valid(_) => None,
+            MetricStatus::Unavailable => Some("System CPU metric unavailable".to_string()),
+            MetricStatus::Stale => Some("System CPU metric is stale".to_string()),
+            MetricStatus::Error(e) => Some(e.clone()),
+        };
 
         Ok(ServiceStatusInfo {
             connected_to_service: false,
             service_installed: installed,
             service_running: running,
             service_version: env!("CARGO_PKG_VERSION").to_string(),
-            is_elevated: self.local.platform.is_current_process_elevated(),
+            is_elevated: client_elevated,
             mode: "local_fallback".to_string(),
             pipe_name: self.ipc.pipe_name().to_string(),
             uptime_secs: self.local.started_at.elapsed().as_secs(),
@@ -376,6 +415,8 @@ impl AppState {
             dynamic_scheduler_dry_run: sched.dry_run,
             active_performance_mode: self.local.mode_controller.active_mode_id(),
             foreground_pid_synced: false,
+            monitor_healthy: cpu_status.is_valid(),
+            monitor_status_detail: monitor_detail,
         })
     }
 
@@ -1000,8 +1041,20 @@ impl AppState {
             .try_ipc::<AppConfig>(IpcCommand::GetAppConfig, Value::Null)
             .await
         {
-            if let Ok(cfg) = &res {
+            if let Ok(mut cfg) = res {
+                // Preserve per-user desktop UI preferences (theme, language, table layout, updates)
+                // when running GUI as a non-elevated user against the elevated background service.
+                if !self.local.platform.is_current_process_elevated()
+                    && let Ok(local_disk) = AppConfig::load_from_file(&self.local.paths.config_file) {
+                        cfg.language = local_disk.language;
+                        cfg.theme = local_disk.theme;
+                        cfg.minimize_to_tray = local_disk.minimize_to_tray;
+                        cfg.start_with_windows = local_disk.start_with_windows;
+                        cfg.process_table = local_disk.process_table;
+                        cfg.updates = local_disk.updates;
+                    }
                 *self.local.config.write() = cfg.clone();
+                return Ok(cfg);
             }
             return res;
         }
@@ -1015,14 +1068,30 @@ impl AppState {
             tracing::warn!(error = %e, "Failed updating HKCU autostart entry");
         }
 
-        if let Some(res) = self
-            .try_ipc::<AppConfig>(IpcCommand::UpdateAppConfig, serde_json::to_value(&next)?)
-            .await
-        {
-            if let Ok(saved) = &res {
-                *self.local.config.write() = saved.clone();
+        let current = self.local.config.read().clone();
+        let service_fields_changed = service_config_differs(&current, &next);
+
+        if self.is_service_connected() {
+            if !self.local.platform.is_current_process_elevated() && !service_fields_changed {
+                // Only GUI-local preferences changed (theme, language, table columns, update settings):
+                // persist locally for this interactive user without requiring Admin elevation.
+                self.local.storage.save_app_config(&next)?;
+                next.save_to_file(&self.local.paths.config_file)?;
+                *self.local.config.write() = next.clone();
+                return Ok(next);
             }
-            return res;
+
+            if let Some(res) = self
+                .try_ipc::<AppConfig>(IpcCommand::UpdateAppConfig, serde_json::to_value(&next)?)
+                .await
+            {
+                if let Ok(saved) = &res {
+                    let _ = self.local.storage.save_app_config(saved);
+                    let _ = saved.save_to_file(&self.local.paths.config_file);
+                    *self.local.config.write() = saved.clone();
+                }
+                return res;
+            }
         }
 
         self.local.storage.save_app_config(&next)?;
@@ -1064,6 +1133,18 @@ impl AppState {
             let _ = try_stop_windows_service();
         }
     }
+}
+
+fn service_config_differs(a: &AppConfig, b: &AppConfig) -> bool {
+    a.stop_service_on_exit != b.stop_service_on_exit
+        || a.process_refresh_interval_ms != b.process_refresh_interval_ms
+        || a.system_refresh_interval_ms != b.system_refresh_interval_ms
+        || a.history_retention_days != b.history_retention_days
+        || a.log_level != b.log_level
+        || a.rules_auto_apply != b.rules_auto_apply
+        || a.active_performance_mode != b.active_performance_mode
+        || a.dynamic_scheduler != b.dynamic_scheduler
+        || a.auto_memory_clean != b.auto_memory_clean
 }
 
 fn query_scm_brief() -> (bool, bool) {

@@ -62,14 +62,13 @@ pub fn validate_rule(rule: &ProcessRule) -> Result<()> {
     }
 
     // RealTime priority is disallowed in automatic rules (Section 4.1).
-    if let Some(p) = rule.priority {
-        if p.is_dangerous() {
+    if let Some(p) = rule.priority
+        && p.is_dangerous() {
             return Err(OptimizerError::InvalidArgument(
                 "RealTime priority is prohibited in automated rules to prevent system lockups"
                     .to_string(),
             ));
         }
-    }
 
     // Block automated rules targeting protected Windows critical/security processes.
     if optimizer_common::is_protected_process_name(&rule.process_name) {
@@ -179,20 +178,18 @@ pub fn detect_rule_conflicts(rules: &[ProcessRule]) -> Vec<RuleConflict> {
             }
 
             let mut reasons = Vec::new();
-            if let (Some(pa), Some(pb)) = (a.priority, b.priority) {
-                if pa != pb {
+            if let (Some(pa), Some(pb)) = (a.priority, b.priority)
+                && pa != pb {
                     reasons.push(format!(
                         "conflicting priorities ({} vs {})",
                         pa.as_str(),
                         pb.as_str()
                     ));
                 }
-            }
-            if let (Some(ca), Some(cb)) = (&a.cpu_sets, &b.cpu_sets) {
-                if ca != cb {
+            if let (Some(ca), Some(cb)) = (&a.cpu_sets, &b.cpu_sets)
+                && ca != cb {
                     reasons.push("conflicting CPU Sets assignments".to_string());
                 }
-            }
 
             if !reasons.is_empty() {
                 conflicts.push(RuleConflict {
@@ -319,6 +316,8 @@ mod tests {
             cpu_sets: vec![],
             affinity_mask: Some(0xFF),
             username: Some("USER".into()),
+            user_sid: Some("S-1-5-21-1000-1001".into()),
+            session_id: Some(1),
             is_elevated: Some(false),
             is_critical: false,
             is_protected: false,

@@ -5,12 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use optimizer_common::{
-    is_critical_pid, is_protected_process_name, validate_process_action, OptimizerError,
-    ProcessActionKind, Result,
+    is_critical_pid, is_protected_process_name, utc_now_ms, validate_process_action,
+    MonotonicClock, OptimizerError, ProcessActionKind, Result,
 };
 use optimizer_core::{
     CpuAffinityInfo, OperationLogEntry, PriorityClass, ProcessDeltaUpdate, ProcessDetail,
-    ProcessIdentity, ProcessInfo, ProcessPlatform, SavedProcessState,
+    ProcessIdentity, ProcessInfo, ProcessPlatform, ProcessStatus, SavedProcessState,
 };
 use parking_lot::RwLock;
 
@@ -20,13 +20,14 @@ struct ManagerState {
     tracker: ProcessCpuTracker,
     processes: HashMap<ProcessIdentity, ProcessInfo>,
     saved_states: HashMap<ProcessIdentity, SavedProcessState>,
-    last_refresh_ms: i64,
+    has_refreshed: bool,
 }
 
 /// Manages live process state, incremental deltas, safe mutations, and rollback history.
 pub struct ProcessManager<P: ProcessPlatform> {
     platform: Arc<P>,
     self_pid: u32,
+    clock: MonotonicClock,
     state: RwLock<ManagerState>,
 }
 
@@ -35,11 +36,12 @@ impl<P: ProcessPlatform> ProcessManager<P> {
         Self {
             platform,
             self_pid: std::process::id(),
+            clock: MonotonicClock::new(),
             state: RwLock::new(ManagerState {
                 tracker: ProcessCpuTracker::new(logical_cpus),
                 processes: HashMap::with_capacity(256),
                 saved_states: HashMap::new(),
-                last_refresh_ms: 0,
+                has_refreshed: false,
             }),
         }
     }
@@ -55,10 +57,11 @@ impl<P: ProcessPlatform> ProcessManager<P> {
     /// Refreshes all running processes from the OS and produces an incremental `ProcessDeltaUpdate`.
     pub fn refresh(&self) -> Result<ProcessDeltaUpdate> {
         let raw_samples = self.platform.enumerate_processes()?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mono_ms = self.clock.now_ms();
+        let wall_ms = utc_now_ms();
 
         let mut guard = self.state.write();
-        let is_first = guard.last_refresh_ms == 0;
+        let is_first = !guard.has_refreshed;
         let mut live_ids = HashSet::with_capacity(raw_samples.len());
         let mut updated = Vec::new();
 
@@ -72,7 +75,8 @@ impl<P: ProcessPlatform> ProcessManager<P> {
                 raw.user_time_100ns,
                 raw.working_set_bytes,
                 raw.private_bytes,
-                now_ms,
+                mono_ms,
+                wall_ms,
             );
 
             let is_protected = raw.is_critical
@@ -103,6 +107,8 @@ impl<P: ProcessPlatform> ProcessManager<P> {
                 cpu_sets: raw.cpu_sets,
                 affinity_mask: raw.affinity_mask,
                 username: raw.username,
+                user_sid: raw.user_sid,
+                session_id: raw.session_id,
                 is_elevated: raw.is_elevated,
                 is_critical: raw.is_critical,
                 is_protected,
@@ -134,13 +140,13 @@ impl<P: ProcessPlatform> ProcessManager<P> {
         });
         guard.tracker.prune_exited(&live_ids);
         guard.saved_states.retain(|id, _| live_ids.contains(id));
-        guard.last_refresh_ms = now_ms;
+        guard.has_refreshed = true;
 
         Ok(ProcessDeltaUpdate {
             updated,
             removed,
             total_count: guard.processes.len(),
-            timestamp_ms: now_ms,
+            timestamp_ms: wall_ms,
             full_sync: is_first,
         })
     }
@@ -373,25 +379,20 @@ impl<P: ProcessPlatform> ProcessManager<P> {
 
         let mut restored_parts = Vec::new();
 
-        if let (Some(orig), Some(applied)) = (saved.original_priority, saved.applied_priority) {
-            if let Ok(current) = self.platform.get_priority(proc_info.identity) {
-                if current == applied {
+        if let (Some(orig), Some(applied)) = (saved.original_priority, saved.applied_priority)
+            && let Ok(current) = self.platform.get_priority(proc_info.identity)
+                && current == applied {
                     let verified = self.platform.set_priority(proc_info.identity, orig)?;
                     restored_parts.push(format!("priority->{}", verified.as_str()));
                 }
-            }
-        }
 
         if let (Some(orig_sets), Some(applied_sets)) =
             (&saved.original_cpu_sets, &saved.applied_cpu_sets)
-        {
-            if let Ok(current) = self.platform.get_cpu_affinity(proc_info.identity) {
-                if current.cpu_set_ids == *applied_sets {
+            && let Ok(current) = self.platform.get_cpu_affinity(proc_info.identity)
+                && current.cpu_set_ids == *applied_sets {
                     let verified = self.platform.set_cpu_sets(proc_info.identity, orig_sets)?;
                     restored_parts.push(format!("cpu_sets->{:?}", verified.cpu_set_ids));
                 }
-            }
-        }
 
         self.state.write().saved_states.remove(&proc_info.identity);
 
@@ -428,7 +429,7 @@ impl<P: ProcessPlatform> ProcessManager<P> {
         Ok(log)
     }
 
-    /// Suspends threads of a non-protected process.
+    /// Suspends threads of a non-protected process, reporting complete vs partial thread outcomes.
     pub fn suspend_process(&self, pid: u32, actor: &str) -> Result<OperationLogEntry> {
         let proc_info = self
             .find_by_pid(pid)
@@ -442,15 +443,37 @@ impl<P: ProcessPlatform> ProcessManager<P> {
             ProcessActionKind::Suspend,
         )?;
 
-        self.platform.suspend_process(proc_info.identity)?;
+        let result = self.platform.suspend_process(proc_info.identity)?;
+        if result.complete {
+            let mut guard = self.state.write();
+            if let Some(p) = guard.processes.get_mut(&proc_info.identity) {
+                p.status = ProcessStatus::Suspended;
+            }
+        }
 
         let mut log = OperationLogEntry::new("process", "suspend", actor);
         log.target_pid = Some(proc_info.pid);
         log.target_process = Some(proc_info.name);
+        log.success = result.complete;
+        log.status = Some(result.status);
+        log.after_value = Some(format!(
+            "{} (ok={}/{}, failed={}, skipped={})",
+            if result.complete {
+                "suspended"
+            } else {
+                "partial_suspend"
+            },
+            result.succeeded,
+            result.total_threads,
+            result.failed,
+            result.skipped
+        ));
+        log.error_message = result.error_summary;
         Ok(log)
     }
 
-    /// Resumes threads of a suspended process.
+    /// Resumes suspended threads of a process, distinguishing skipped already-running threads
+    /// and partial thread failures.
     pub fn resume_process(&self, pid: u32, actor: &str) -> Result<OperationLogEntry> {
         let proc_info = self
             .find_by_pid(pid)
@@ -464,11 +487,32 @@ impl<P: ProcessPlatform> ProcessManager<P> {
             ProcessActionKind::Resume,
         )?;
 
-        self.platform.resume_process(proc_info.identity)?;
+        let result = self.platform.resume_process(proc_info.identity)?;
+        if result.complete {
+            let mut guard = self.state.write();
+            if let Some(p) = guard.processes.get_mut(&proc_info.identity) {
+                p.status = ProcessStatus::Running;
+            }
+        }
 
         let mut log = OperationLogEntry::new("process", "resume", actor);
         log.target_pid = Some(proc_info.pid);
         log.target_process = Some(proc_info.name);
+        log.success = result.complete;
+        log.status = Some(result.status);
+        log.after_value = Some(format!(
+            "{} (resumed={}/{}, already_running={}, failed={})",
+            if result.complete {
+                "resumed"
+            } else {
+                "partial_resume"
+            },
+            result.succeeded,
+            result.total_threads,
+            result.skipped,
+            result.failed
+        ));
+        log.error_message = result.error_summary;
         Ok(log)
     }
 
@@ -508,7 +552,7 @@ fn process_meaningfully_changed(old: &ProcessInfo, new: &ProcessInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use optimizer_core::{ProcessStatus, RawProcessSample};
+    use optimizer_core::{OperationStatus, RawProcessSample, ThreadOperationResult};
     use parking_lot::Mutex;
 
     struct MockPlatform {
@@ -548,6 +592,8 @@ mod tests {
                     cpu_sets: vec![],
                     affinity_mask: Some(0xFF),
                     username: Some("USER".into()),
+                    user_sid: Some("S-1-5-21-1000-1001".into()),
+                    session_id: Some(1),
                     is_elevated: Some(false),
                     is_critical: false,
                     access_limited: false,
@@ -571,6 +617,8 @@ mod tests {
                     cpu_sets: vec![],
                     affinity_mask: None,
                     username: Some("NT AUTHORITY\\SYSTEM".into()),
+                    user_sid: Some("S-1-5-18".into()),
+                    session_id: Some(0),
                     is_elevated: Some(true),
                     is_critical: true,
                     access_limited: false,
@@ -621,11 +669,27 @@ mod tests {
         fn terminate_process(&self, _identity: ProcessIdentity) -> Result<()> {
             Ok(())
         }
-        fn suspend_process(&self, _identity: ProcessIdentity) -> Result<()> {
-            Ok(())
+        fn suspend_process(&self, _identity: ProcessIdentity) -> Result<ThreadOperationResult> {
+            Ok(ThreadOperationResult {
+                total_threads: 4,
+                succeeded: 3,
+                failed: 1,
+                skipped: 0,
+                complete: false,
+                status: OperationStatus::PartialSuccess,
+                error_summary: Some("1/4 threads failed".into()),
+            })
         }
-        fn resume_process(&self, _identity: ProcessIdentity) -> Result<()> {
-            Ok(())
+        fn resume_process(&self, _identity: ProcessIdentity) -> Result<ThreadOperationResult> {
+            Ok(ThreadOperationResult {
+                total_threads: 4,
+                succeeded: 3,
+                failed: 0,
+                skipped: 1,
+                complete: true,
+                status: OperationStatus::Success,
+                error_summary: None,
+            })
         }
         fn open_process_folder(&self, _exe_path: &str) -> Result<()> {
             Ok(())
@@ -667,5 +731,21 @@ mod tests {
             plat.get_priority(ProcessIdentity::new(5000, 12345)).unwrap(),
             PriorityClass::Normal
         );
+
+        // Partial thread suspension must report PartialSuccess (never silent success)
+        let susp = mgr.suspend_process(5000, "user").expect("suspend");
+        assert!(!susp.success);
+        assert_eq!(susp.status, Some(OperationStatus::PartialSuccess));
+        assert!(susp.error_message.is_some());
+
+        // Full resume reports Success and distinguishes skipped already-running threads
+        let resm = mgr.resume_process(5000, "user").expect("resume");
+        assert!(resm.success);
+        assert_eq!(resm.status, Some(OperationStatus::Success));
+        assert!(resm
+            .after_value
+            .as_deref()
+            .unwrap_or("")
+            .contains("already_running=1"));
     }
 }

@@ -146,8 +146,8 @@ impl PerformanceModeController {
         };
 
         // 1. If currently in an auto-activated mode (like Game Mode), check if all target processes exited.
-        if let Some(restore_mode_id) = prev_id {
-            if let Some(active_profile) = profiles.iter().find(|p| p.id == active_id) {
+        if let Some(restore_mode_id) = prev_id
+            && let Some(active_profile) = profiles.iter().find(|p| p.id == active_id) {
                 let any_target_running = active_profile
                     .target_processes
                     .iter()
@@ -177,7 +177,6 @@ impl PerformanceModeController {
                     return (logs, saved_states);
                 }
             }
-        }
 
         // 2. If in Normal mode, check if any auto-activate profile (e.g. Game Mode) matched a live process.
         if active_id == "normal" {
@@ -254,9 +253,9 @@ impl PerformanceModeController {
             .filter(|s| !s.trim().is_empty())
         {
             let needs_switch = self.state.lock().previous_power_plan_guid.is_none();
-            if needs_switch {
-                if let Ok(prev_guid) = power_platform.get_active_power_plan() {
-                    if !prev_guid.eq_ignore_ascii_case(target_guid) {
+            if needs_switch
+                && let Ok(prev_guid) = power_platform.get_active_power_plan()
+                    && !prev_guid.eq_ignore_ascii_case(target_guid) {
                         let mut log = OperationLogEntry::new(
                             "performance_mode",
                             "set_power_plan",
@@ -275,8 +274,6 @@ impl PerformanceModeController {
                         }
                         logs.push(log);
                     }
-                }
-            }
         }
 
         let target_set: HashSet<String> = profile
@@ -319,9 +316,9 @@ impl PerformanceModeController {
             let mut modified = false;
 
             if target_set.contains(&lower) {
-                if let Some(target_prio) = profile.target_priority {
-                    if !target_prio.is_dangerous() && proc_info.priority != Some(target_prio) {
-                        if let Ok((verified, log, saved)) = process_mgr.set_priority(
+                if let Some(target_prio) = profile.target_priority
+                    && !target_prio.is_dangerous() && proc_info.priority != Some(target_prio)
+                        && let Ok((verified, log, saved)) = process_mgr.set_priority(
                             proc_info.pid,
                             target_prio,
                             false,
@@ -336,11 +333,9 @@ impl PerformanceModeController {
                             }
                             modified = true;
                         }
-                    }
-                }
-                if let Some(cpu_sets) = &profile.target_cpu_sets {
-                    if !cpu_sets.is_empty() && proc_info.cpu_sets != *cpu_sets {
-                        if let Ok((verified, log, saved)) =
+                if let Some(cpu_sets) = &profile.target_cpu_sets
+                    && !cpu_sets.is_empty() && proc_info.cpu_sets != *cpu_sets
+                        && let Ok((verified, log, saved)) =
                             process_mgr.set_cpu_sets(proc_info.pid, cpu_sets, &source_tag, actor)
                         {
                             record.original_cpu_sets = Some(proc_info.cpu_sets.clone());
@@ -351,13 +346,11 @@ impl PerformanceModeController {
                             }
                             modified = true;
                         }
-                    }
-                }
             } else if bg_set.contains(&lower) {
                 // Conservative background load management while Performance / Game mode is active.
-                if let Some(curr) = proc_info.priority {
-                    if let Some(stepped) = curr.conservative_throttle_target() {
-                        if let Ok((verified, log, saved)) = process_mgr.set_priority(
+                if let Some(curr) = proc_info.priority
+                    && let Some(stepped) = curr.conservative_throttle_target()
+                        && let Ok((verified, log, saved)) = process_mgr.set_priority(
                             proc_info.pid,
                             stepped,
                             false,
@@ -372,8 +365,6 @@ impl PerformanceModeController {
                             }
                             modified = true;
                         }
-                    }
-                }
             }
 
             if modified {
@@ -415,26 +406,19 @@ impl PerformanceModeController {
 
         for item in applied_list {
             let mut restored = Vec::new();
-            if let (Some(orig), Some(applied)) = (item.original_priority, item.applied_priority) {
-                if let Ok(curr) = platform.get_priority(item.identity) {
-                    if curr == applied {
-                        if let Ok(v) = platform.set_priority(item.identity, orig) {
+            if let (Some(orig), Some(applied)) = (item.original_priority, item.applied_priority)
+                && let Ok(curr) = platform.get_priority(item.identity)
+                    && curr == applied
+                        && let Ok(v) = platform.set_priority(item.identity, orig) {
                             restored.push(format!("priority->{}", v.as_str()));
                         }
-                    }
-                }
-            }
             if let (Some(orig_sets), Some(applied_sets)) =
                 (&item.original_cpu_sets, &item.applied_cpu_sets)
-            {
-                if let Ok(curr) = platform.get_cpu_affinity(item.identity) {
-                    if curr.cpu_set_ids == *applied_sets {
-                        if let Ok(v) = platform.set_cpu_sets(item.identity, orig_sets) {
+                && let Ok(curr) = platform.get_cpu_affinity(item.identity)
+                    && curr.cpu_set_ids == *applied_sets
+                        && let Ok(v) = platform.set_cpu_sets(item.identity, orig_sets) {
                             restored.push(format!("cpu_sets->{:?}", v.cpu_set_ids));
                         }
-                    }
-                }
-            }
             if !restored.is_empty() {
                 let mut log =
                     OperationLogEntry::new("performance_mode", "restore_process_state", actor);

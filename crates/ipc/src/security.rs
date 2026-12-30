@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
@@ -16,11 +17,13 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFOR
 
 use optimizer_common::{OptimizerError, Result};
 use optimizer_windows::handle::{map_win_error, LocalAllocGuard, OwnedHandle};
+use optimizer_windows::process::enumerate::sid_to_string;
 
 /// Protected SDDL granting:
 /// - `SY` (LocalSystem): Generic All
 /// - `BA` (Built-in Administrators): Generic All
 /// - `IU` (Interactive Local Users): Generic Read + Write
+///
 /// Explicitly excludes Everyone (`WD`), Anonymous (`AN`), and Network (`NU`).
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 
@@ -30,8 +33,50 @@ pub struct ClientIdentity {
     pub pid: u32,
     pub session_id: u32,
     pub username: Option<String>,
+    pub user_sid: Option<String>,
     pub is_elevated: bool,
     pub exe_path: Option<String>,
+}
+
+/// Checks whether a connected IPC client executable matches the trusted sibling desktop binary
+/// (`SystemOptimizer.exe`) co-located with the service or installed under Program Files.
+pub fn is_trusted_desktop_client(client: &ClientIdentity, service_exe_dir: Option<&Path>) -> bool {
+    let Some(ref raw_client_path) = client.exe_path else {
+        return false;
+    };
+    let client_path = Path::new(raw_client_path);
+    let Some(file_name) = client_path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !file_name.eq_ignore_ascii_case("SystemOptimizer.exe") {
+        return false;
+    }
+
+    let Ok(canon_client) = std::fs::canonicalize(client_path) else {
+        return false;
+    };
+
+    // 1. Sibling of SystemOptimizerService.exe
+    if let Some(dir) = service_exe_dir {
+        let expected = dir.join("SystemOptimizer.exe");
+        if let Ok(canon_expected) = std::fs::canonicalize(expected)
+            && canon_client == canon_expected {
+                return true;
+            }
+    }
+
+    // 2. Installed Program Files location
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let installed = Path::new(&pf)
+            .join("RustSystemOptimizer")
+            .join("SystemOptimizer.exe");
+        if let Ok(canon_installed) = std::fs::canonicalize(installed)
+            && canon_client == canon_installed {
+                return true;
+            }
+    }
+
+    false
 }
 
 /// Owned Windows `SECURITY_DESCRIPTOR` + `SECURITY_ATTRIBUTES` wrapper for Named Pipe creation.
@@ -119,19 +164,22 @@ pub fn verify_pipe_client(pipe_raw_handle: isize) -> Result<ClientIdentity> {
         detail: "Invalid handle opening IPC client process".to_string(),
     })?;
 
-    // Inspect executable path and token via existing windows-platform helpers or direct token query.
-    let (username, is_elevated, exe_path) = inspect_client_process(proc_handle.as_raw());
+    // Inspect executable path, SID, username, and token elevation via Win32.
+    let (username, user_sid, is_elevated, exe_path) = inspect_client_process(proc_handle.as_raw());
 
     Ok(ClientIdentity {
         pid: client_pid,
         session_id,
         username,
+        user_sid,
         is_elevated,
         exe_path,
     })
 }
 
-fn inspect_client_process(handle: HANDLE) -> (Option<String>, bool, Option<String>) {
+fn inspect_client_process(
+    handle: HANDLE,
+) -> (Option<String>, Option<String>, bool, Option<String>) {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows::core::PWSTR;
@@ -168,10 +216,10 @@ fn inspect_client_process(handle: HANDLE) -> (Option<String>, bool, Option<Strin
     let mut raw_token = HANDLE::default();
     // SAFETY: Token handle wrapped in `OwnedHandle`.
     if unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut raw_token) }.is_err() {
-        return (None, false, exe_path);
+        return (None, None, false, exe_path);
     }
     let Some(token) = OwnedHandle::from_raw(raw_token) else {
-        return (None, false, exe_path);
+        return (None, None, false, exe_path);
     };
 
     let mut elev = TOKEN_ELEVATION::default();
@@ -193,6 +241,7 @@ fn inspect_client_process(handle: HANDLE) -> (Option<String>, bool, Option<Strin
     // SAFETY: Size query.
     let _ = unsafe { GetTokenInformation(token.as_raw(), TokenUser, None, 0, &mut needed) };
     let mut username = None;
+    let mut user_sid = None;
     if needed > 0 && needed < 65_536 {
         let mut buf = vec![0u8; needed as usize];
         // SAFETY: Buffer matches `needed`.
@@ -209,6 +258,7 @@ fn inspect_client_process(handle: HANDLE) -> (Option<String>, bool, Option<Strin
         {
             // SAFETY: Valid `TOKEN_USER` initialized by `GetTokenInformation`.
             let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+            user_sid = sid_to_string(user.User.Sid);
             let mut nbuf = vec![0u16; 256];
             let mut dbuf = vec![0u16; 256];
             let mut nlen = nbuf.len() as u32;
@@ -239,5 +289,5 @@ fn inspect_client_process(handle: HANDLE) -> (Option<String>, bool, Option<Strin
         }
     }
 
-    (username, is_elevated, exe_path)
+    (username, user_sid, is_elevated, exe_path)
 }

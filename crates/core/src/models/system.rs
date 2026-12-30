@@ -56,11 +56,38 @@ pub struct TopProcessSummary {
     pub private_bytes: u64,
 }
 
+/// Explicit telemetry health status preventing missing or stale data from masquerading as 0%.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "value", rename_all = "snake_case")]
+pub enum MetricStatus<T> {
+    Valid(T),
+    Unavailable,
+    Stale,
+    Error(String),
+}
+
+impl<T> MetricStatus<T> {
+    pub fn is_valid(&self) -> bool {
+        matches!(self, Self::Valid(_))
+    }
+
+    pub fn as_valid(&self) -> Option<&T> {
+        match self {
+            Self::Valid(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
 /// Unified point-in-time system snapshot model (Section 4.4).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSnapshot {
     pub timestamp_ms: i64,
     pub total_cpu_usage_pct: f32,
+    #[serde(default = "default_metric_healthy")]
+    pub cpu_metric_healthy: bool,
+    #[serde(default)]
+    pub cpu_metric_status: Option<MetricStatus<f32>>,
     pub cpu_frequency_mhz: u64,
     pub per_core_usage: Vec<CoreUsage>,
     pub memory: SystemMemoryInfo,
@@ -75,6 +102,10 @@ pub struct SystemSnapshot {
     pub auto_memory_clean_enabled: bool,
     pub top_cpu_processes: Vec<TopProcessSummary>,
     pub top_memory_processes: Vec<TopProcessSummary>,
+}
+
+fn default_metric_healthy() -> bool {
+    true
 }
 
 /// Compact historical system sample stored in SQLite `system_history`.

@@ -118,6 +118,7 @@ export const backend = {
     invoke<void>('install_downloaded_update', { installerPath }),
   openReleaseUrl: (url: string) => invoke<void>('open_release_url', { url }),
   openUpdatesFolder: () => invoke<void>('open_updates_folder'),
+  relaunchAsAdmin: () => invoke<void>('relaunch_as_admin'),
 
   onSystemSnapshot: (cb: (snap: SystemSnapshot) => void): Promise<UnlistenFn> =>
     listen<SystemSnapshot>('system-snapshot', (ev) => cb(ev.payload)),

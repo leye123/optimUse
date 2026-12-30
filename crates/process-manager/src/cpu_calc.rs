@@ -12,7 +12,7 @@ const DEFAULT_HISTORY_CAPACITY: usize = 120;
 #[derive(Debug, Clone, Copy)]
 struct PrevCpuSample {
     total_cpu_100ns: u64,
-    sampled_at_ms: i64,
+    sampled_mono_ms: u64,
 }
 
 /// Computed normalized and single-core CPU percentages for one process sample.
@@ -43,7 +43,10 @@ impl ProcessCpuTracker {
         }
     }
 
-    /// Computes normalized & single-core CPU percentages for a process sample and records history.
+    /// Computes normalized & single-core CPU percentages using strictly monotonic `mono_ms`
+    /// for the elapsed interval (immune to system wall-clock jumps), while stamping display
+    /// history rows with `wall_timestamp_ms`.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_sample(
         &mut self,
         identity: ProcessIdentity,
@@ -51,14 +54,15 @@ impl ProcessCpuTracker {
         user_100ns: u64,
         working_set_bytes: u64,
         private_bytes: u64,
-        now_ms: i64,
+        mono_ms: u64,
+        wall_timestamp_ms: i64,
     ) -> CpuSampleResult {
         let total_cpu_100ns = kernel_100ns.saturating_add(user_100ns);
 
         let result = if let Some(prev) = self.previous.get(&identity) {
-            let dt_ms = now_ms.saturating_sub(prev.sampled_at_ms);
+            let dt_ms = mono_ms.saturating_sub(prev.sampled_mono_ms);
             if dt_ms > 0 {
-                let dt_100ns = (dt_ms as u64).saturating_mul(10_000);
+                let dt_100ns = dt_ms.saturating_mul(10_000);
                 let d_cpu = total_cpu_100ns.saturating_sub(prev.total_cpu_100ns);
                 let max_single = 100.0 * (self.logical_cpus as f64);
                 let single = ((d_cpu as f64 / dt_100ns as f64) * 100.0).clamp(0.0, max_single);
@@ -84,7 +88,7 @@ impl ProcessCpuTracker {
             identity,
             PrevCpuSample {
                 total_cpu_100ns,
-                sampled_at_ms: now_ms,
+                sampled_mono_ms: mono_ms,
             },
         );
 
@@ -96,7 +100,7 @@ impl ProcessCpuTracker {
             ring.pop_front();
         }
         ring.push_back(ProcessHistoryPoint {
-            timestamp_ms: now_ms,
+            timestamp_ms: wall_timestamp_ms,
             cpu_normalized_pct: result.normalized_pct,
             working_set_bytes,
             private_bytes,
@@ -130,17 +134,34 @@ mod tests {
         let id1 = ProcessIdentity::new(1000, 111_111);
 
         // First sample yields 0%
-        let r0 = tracker.record_sample(id1, 0, 0, 1000, 500, 10_000);
+        let r0 = tracker.record_sample(id1, 0, 0, 1000, 500, 10_000, 1_700_000_010_000);
         assert_eq!(r0.normalized_pct, 0.0);
 
-        // 1 second elapsed (= 10_000_000 100ns ticks). Process consumed 2 full cores (20_000_000 100ns).
-        let r1 = tracker.record_sample(id1, 10_000_000, 10_000_000, 1000, 500, 11_000);
+        // 1 second elapsed (= 10_000_000 100ns ticks). Even if wall clock jumps BACKWARD by 1 hour,
+        // monotonic interval stays exactly 1000ms -> 2 full cores (200% single / 25% normalized).
+        let r1 = tracker.record_sample(
+            id1,
+            10_000_000,
+            10_000_000,
+            1000,
+            500,
+            11_000,
+            1_700_000_010_000 - 3_600_000,
+        );
         assert!((r1.single_core_pct - 200.0).abs() < 0.01);
         assert!((r1.normalized_pct - 25.0).abs() < 0.01);
 
         // Same PID reused with a different creation timestamp -> treated as fresh process (0%).
         let id_reused = ProcessIdentity::new(1000, 222_222);
-        let r_reused = tracker.record_sample(id_reused, 5_000_000, 5_000_000, 1000, 500, 12_000);
+        let r_reused = tracker.record_sample(
+            id_reused,
+            5_000_000,
+            5_000_000,
+            1000,
+            500,
+            12_000,
+            1_700_000_012_000,
+        );
         assert_eq!(r_reused.normalized_pct, 0.0);
     }
 }

@@ -2,12 +2,14 @@
 //! error types, configuration persistence, application paths, structured logging,
 //! and critical process protection guards.
 
+pub mod clock;
 pub mod config;
 pub mod error;
 pub mod logging;
 pub mod paths;
 pub mod protection;
 
+pub use clock::{utc_now_ms, MonotonicClock};
 pub use config::{
     is_valid_github_repo, AppConfig, AutoMemoryCleanSettings, DynamicSchedulerSettings,
     ProcessTablePreferences, UpdateSettings, DEFAULT_UPDATE_GITHUB_REPO,

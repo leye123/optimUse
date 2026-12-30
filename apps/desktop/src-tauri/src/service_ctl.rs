@@ -6,7 +6,7 @@
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use optimizer_common::{OptimizerError, Result};
 use optimizer_windows::handle::{map_win_error, OwnedHandle};
@@ -16,7 +16,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 const SERVICE_EXE_NAME: &str = "SystemOptimizerService.exe";
 
@@ -51,14 +51,13 @@ impl ServiceAccountChoice {
 
 /// Resolves the path of our sibling `SystemOptimizerService.exe` executable.
 pub fn locate_service_executable() -> Result<PathBuf> {
-    if let Ok(curr) = std::env::current_exe() {
-        if let Some(dir) = curr.parent() {
+    if let Ok(curr) = std::env::current_exe()
+        && let Some(dir) = curr.parent() {
             let sibling = dir.join(SERVICE_EXE_NAME);
             if sibling.exists() {
                 return Ok(sibling);
             }
         }
-    }
 
     if let Some(pf) = std::env::var_os("ProgramFiles") {
         let installed = PathBuf::from(pf)
@@ -101,7 +100,7 @@ pub fn execute_service_action(
     Ok(())
 }
 
-fn run_service_helper(exe: &PathBuf, params: &str) -> Result<()> {
+fn run_service_helper(exe: &Path, params: &str) -> Result<()> {
     let verb = if is_current_process_elevated() {
         "open"
     } else {
@@ -164,6 +163,43 @@ fn run_service_helper(exe: &PathBuf, params: &str) -> Result<()> {
         return Err(OptimizerError::ServiceError(format!(
             "SystemOptimizerService.exe '{params}' exited with code {exit_code}"
         )));
+    }
+
+    Ok(())
+}
+
+/// Relaunches the currently running `SystemOptimizer.exe` desktop GUI with Windows UAC elevation
+/// (`"runas"`), passing `--wait-prev` so the new elevated instance waits cleanly for this instance
+/// to release its single-instance lock before showing its window.
+pub fn relaunch_gui_as_admin() -> Result<()> {
+    let exe = std::env::current_exe().map_err(|e| {
+        OptimizerError::ServiceError(format!("Unable to resolve current GUI executable path: {e}"))
+    })?;
+
+    let verb_w = to_wide_null("runas");
+    let file_w = to_wide_null(&exe.to_string_lossy());
+    let params_w = to_wide_null("--wait-prev");
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        lpVerb: PCWSTR(verb_w.as_ptr()),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    // SAFETY: All wide string buffers live across the synchronous `ShellExecuteExW` call
+    // and `cbSize` matches `size_of::<SHELLEXECUTEINFOW>()`.
+    if let Err(err) = unsafe { ShellExecuteExW(&mut info) } {
+        let win32_code = (err.code().0 as u32) & 0xFFFF;
+        if win32_code == ERROR_CANCELLED.0 {
+            return Err(OptimizerError::AccessDenied {
+                target: "SystemOptimizer.exe".to_string(),
+                detail: "Administrator elevation (UAC) was cancelled by user".to_string(),
+            });
+        }
+        return Err(map_win_error("ShellExecuteExW(relaunch_admin)", "gui", err));
     }
 
     Ok(())

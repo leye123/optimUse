@@ -83,6 +83,7 @@ const categoryOptions = computed(() => [
   { label: t.value.logs.catWatchdog, value: 'watchdog' },
   { label: t.value.logs.catPerfMode, value: 'performance_mode' },
   { label: t.value.logs.catService, value: 'service' },
+  { label: t.value.logs.catIpc, value: 'ipc' },
 ]);
 
 const timeRangeOptions = computed(() => [
@@ -135,12 +136,20 @@ const columns = computed<DataTableColumns<OperationLogEntry>>(() => [
     title: t.value.logs.result,
     key: 'success',
     width: 120,
-    render: (r) =>
-      r.dry_run
-        ? h(NTag, { size: 'tiny', type: 'warning' }, () => t.value.logs.dryRunTag)
-        : h(NTag, { size: 'tiny', type: r.success ? 'success' : 'error' }, () =>
-            r.success ? t.value.common.success : r.error_message || t.value.common.failed,
-          ),
+    render: (r) => {
+      if (r.dry_run) {
+        return h(NTag, { size: 'tiny', type: 'warning' }, () => t.value.logs.dryRunTag);
+      }
+      if (r.status === 'partial_success') {
+        return h(NTag, { size: 'tiny', type: 'warning' }, () => t.value.logs.partialSuccessTag);
+      }
+      if (r.status === 'access_denied') {
+        return h(NTag, { size: 'tiny', type: 'error' }, () => t.value.logs.accessDeniedTag);
+      }
+      return h(NTag, { size: 'tiny', type: r.success ? 'success' : 'error' }, () =>
+        r.success ? t.value.common.success : r.error_message || t.value.common.failed,
+      );
+    },
   },
   { title: t.value.logs.actor, key: 'actor', width: 125, ellipsis: { tooltip: true } },
 ]);

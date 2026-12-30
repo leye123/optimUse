@@ -571,8 +571,15 @@ async function handleContextSelect(key: string) {
 
   if (key === 'suspend') {
     try {
-      await backend.suspendProcess(proc.pid);
-      message.success(`${t.value.processes.msgSuspended}: ${proc.name}`);
+      const log = await backend.suspendProcess(proc.pid);
+      if (log.status === 'partial_success' || !log.success) {
+        message.warning(
+          `${t.value.processes.msgPartialSuspend}: ${proc.name} (${log.after_value || log.error_message || ''})`,
+        );
+      } else {
+        message.success(`${t.value.processes.msgSuspended}: ${proc.name}`);
+      }
+      await monitorStore.refreshProcessesNow();
     } catch (err) {
       message.error(String(err));
     }
@@ -581,8 +588,15 @@ async function handleContextSelect(key: string) {
 
   if (key === 'resume') {
     try {
-      await backend.resumeProcess(proc.pid);
-      message.success(`${t.value.processes.msgResumed}: ${proc.name}`);
+      const log = await backend.resumeProcess(proc.pid);
+      if (log.status === 'partial_success' || !log.success) {
+        message.warning(
+          `${t.value.processes.msgPartialResume}: ${proc.name} (${log.after_value || log.error_message || ''})`,
+        );
+      } else {
+        message.success(`${t.value.processes.msgResumed}: ${proc.name}`);
+      }
+      await monitorStore.refreshProcessesNow();
     } catch (err) {
       message.error(String(err));
     }

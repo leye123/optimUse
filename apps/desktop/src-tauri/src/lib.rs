@@ -24,6 +24,12 @@ use crate::tray_icon::{format_tray_tooltip, render_ram_badge_icon};
 
 /// Launches the Tauri 2 desktop application (`SystemOptimizer.exe`).
 pub fn run() {
+    // When relaunched with UAC elevation (`--wait-prev`), wait briefly for the previous
+    // unprivileged instance to release its single-instance lock cleanly.
+    if std::env::args().any(|a| a == "--wait-prev") {
+        std::thread::sleep(Duration::from_millis(650));
+    }
+
     let paths = AppPaths::for_desktop();
     let _ = paths.ensure_dirs();
     let initial_cfg = AppConfig::load_from_file(&paths.config_file).unwrap_or_default();
@@ -207,13 +213,11 @@ pub fn run() {
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
-                    {
-                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                        && let Some(win) = tray.app_handle().get_webview_window("main") {
                             let _ = win.show();
                             let _ = win.unminimize();
                             let _ = win.set_focus();
                         }
-                    }
                 });
 
             if let Some(icon) = app.default_window_icon() {
@@ -221,11 +225,10 @@ pub fn run() {
             }
             let tray_handle = tray_builder.build(app)?;
 
-            if start_minimized {
-                if let Some(win) = app.get_webview_window("main") {
+            if start_minimized
+                && let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
                 }
-            }
 
             // Spawn background telemetry loop emitting incremental process deltas, system snapshots,
             // Watchdog alerts, Session 0 foreground PID sync, and dynamic RAM% tray icon updates.
@@ -259,25 +262,24 @@ pub fn run() {
                     tick_count += 1;
 
                     // Periodically re-probe background Windows service every ~10 ticks when disconnected.
-                    if !state_bg.is_service_connected() && tick_count % 10 == 0 {
-                        if state_bg.probe_service().await {
+                    if !state_bg.is_service_connected() && tick_count.is_multiple_of(10)
+                        && state_bg.probe_service().await {
                             let _ = app_handle.emit(
                                 "service-status-changed",
                                 serde_json::json!({ "connected": true, "mode": "service" }),
                             );
                         }
-                    }
 
                     // Sync interactive desktop foreground window PID to Session 0 Windows Service.
                     if state_bg.is_service_connected() {
                         let fg_pid = state_bg.local.platform.get_foreground_pid();
-                        if fg_pid != last_fg_pid || tick_count % 2 == 0 {
+                        if fg_pid != last_fg_pid || tick_count.is_multiple_of(2) {
                             state_bg.report_foreground_pid(fg_pid).await;
                             last_fg_pid = fg_pid;
                         }
                     }
 
-                    let flush_db = tick_count % 10 == 0;
+                    let flush_db = tick_count.is_multiple_of(10);
                     let (snap_opt, delta_opt) = state_bg.collect_live_tick(flush_db).await;
                     if let Some(snap) = snap_opt {
                         // Update tray dynamic RAM% badge icon & tooltip.
@@ -301,15 +303,14 @@ pub fn run() {
 
                         let _ = app_handle.emit("system-snapshot", snap);
                     }
-                    if let Some(delta) = delta_opt {
-                        if !delta.updated.is_empty() || !delta.removed.is_empty() || delta.full_sync {
+                    if let Some(delta) = delta_opt
+                        && (!delta.updated.is_empty() || !delta.removed.is_empty() || delta.full_sync) {
                             let _ = app_handle.emit("process-delta", delta);
                         }
-                    }
 
                     // Emit any newly triggered Watchdog alerts to desktop UI.
-                    if tick_count % 2 == 0 {
-                        if let Ok(alerts) = state_bg.get_watchdog_alerts().await {
+                    if tick_count.is_multiple_of(2)
+                        && let Ok(alerts) = state_bg.get_watchdog_alerts().await {
                             for alert in alerts {
                                 if seen_watchdog_alerts.insert(alert.id.clone()) {
                                     let _ = app_handle.emit("watchdog-alert", alert);
@@ -319,7 +320,6 @@ pub fn run() {
                                 seen_watchdog_alerts.clear();
                             }
                         }
-                    }
                 }
             });
 
@@ -385,6 +385,7 @@ pub fn run() {
             commands::install_downloaded_update,
             commands::open_release_url,
             commands::open_updates_folder,
+            commands::relaunch_as_admin,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|e| {

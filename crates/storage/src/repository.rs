@@ -361,11 +361,10 @@ impl StorageRepository {
 
         let mut out = Vec::new();
         for raw in rows {
-            if let Ok(json) = raw {
-                if let Ok(state) = serde_json::from_str::<SavedProcessState>(&json) {
+            if let Ok(json) = raw
+                && let Ok(state) = serde_json::from_str::<SavedProcessState>(&json) {
                     out.push(state);
                 }
-            }
         }
         Ok(out)
     }
@@ -450,11 +449,12 @@ impl StorageRepository {
             let mut stmt = tx
                 .prepare_cached(
                     "INSERT INTO operation_logs (timestamp_ms, category, action, target_pid, target_process,
-                                                 before_value, after_value, success, dry_run, error_message, actor)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                                 before_value, after_value, success, dry_run, error_message, actor, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )
                 .map_err(|e| OptimizerError::StorageError(format!("Prepare operation_logs failed: {e}")))?;
             for l in logs {
+                let status_str = l.status.and_then(|s| serde_json::to_string(&s).ok());
                 stmt.execute(params![
                     l.timestamp_ms,
                     l.category,
@@ -466,7 +466,8 @@ impl StorageRepository {
                     i64::from(l.success),
                     i64::from(l.dry_run),
                     l.error_message,
-                    l.actor
+                    l.actor,
+                    status_str
                 ])
                 .map_err(|e| OptimizerError::StorageError(format!("Insert operation_logs failed: {e}")))?;
             }
@@ -541,7 +542,7 @@ impl StorageRepository {
 
         let sql = format!(
             "SELECT id, timestamp_ms, category, action, target_pid, target_process,
-                    before_value, after_value, success, dry_run, error_message, actor
+                    before_value, after_value, success, dry_run, error_message, actor, status
              FROM operation_logs {where_sql} ORDER BY timestamp_ms DESC LIMIT ?"
         );
 
@@ -551,6 +552,15 @@ impl StorageRepository {
 
         let rows = stmt
             .query_map(rusqlite::params_from_iter(bound_values.iter()), |row| {
+                let success = row.get::<_, i64>(8)? != 0;
+                let raw_status: Option<String> = row.get(12)?;
+                let status = raw_status
+                    .and_then(|s| serde_json::from_str::<optimizer_core::OperationStatus>(&s).ok())
+                    .or(Some(if success {
+                        optimizer_core::OperationStatus::Success
+                    } else {
+                        optimizer_core::OperationStatus::Failed
+                    }));
                 Ok(OperationLogEntry {
                     id: row.get(0)?,
                     timestamp_ms: row.get(1)?,
@@ -560,7 +570,8 @@ impl StorageRepository {
                     target_process: row.get(5)?,
                     before_value: row.get(6)?,
                     after_value: row.get(7)?,
-                    success: row.get::<_, i64>(8)? != 0,
+                    success,
+                    status,
                     dry_run: row.get::<_, i64>(9)? != 0,
                     error_message: row.get(10)?,
                     actor: row.get(11)?,
@@ -725,6 +736,14 @@ impl StorageRepository {
     }
 }
 
+fn escape_csv_field(field: &str) -> String {
+    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,13 +808,5 @@ mod tests {
 
         assert!(repo.delete_rule(&rule.rule_id).expect("delete rule"));
         assert!(repo.list_rules().expect("list after delete").is_empty());
-    }
-}
-
-fn escape_csv_field(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
     }
 }

@@ -9,8 +9,9 @@ use std::os::windows::ffi::OsStringExt;
 
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{FILETIME, HANDLE};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
-    GetTokenInformation, LookupAccountSidW, TokenElevation, TokenUser, SID_NAME_USE,
+    GetTokenInformation, LookupAccountSidW, TokenElevation, TokenUser, PSID, SID_NAME_USE,
     TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -19,6 +20,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     GetPriorityClass, GetProcessAffinityMask, GetProcessDefaultCpuSets, GetProcessHandleCount,
     GetProcessTimes, IsProcessCritical, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
@@ -28,7 +30,9 @@ use windows::Win32::System::Threading::{
 use optimizer_common::{OptimizerError, Result};
 use optimizer_core::{PriorityClass, ProcessIdentity, ProcessStatus, RawProcessSample};
 
-use crate::handle::{filetime_to_u64, filetime_to_unix_ms, map_win_error, OwnedHandle};
+use crate::handle::{
+    filetime_to_u64, filetime_to_unix_ms, map_win_error, LocalAllocGuard, OwnedHandle,
+};
 
 /// Enumerates all running Windows processes using `CreateToolhelp32Snapshot` + `Process32FirstW/NextW`.
 pub fn enumerate_processes() -> Result<Vec<RawProcessSample>> {
@@ -97,6 +101,8 @@ fn collect_single_process(
         cpu_sets: Vec::new(),
         affinity_mask: None,
         username: None,
+        user_sid: None,
+        session_id: process_session_id(pid),
         is_elevated: None,
         is_critical: pid == 0 || pid == 4,
         access_limited: false,
@@ -193,9 +199,10 @@ fn collect_single_process(
         sample.is_critical = critical.as_bool();
     }
 
-    // 8. Token elevation & username (best-effort; fails cleanly for higher-privilege processes).
-    let (username, is_elevated) = query_token_user_and_elevation(h);
+    // 8. Token elevation, user SID & username (best-effort; fails cleanly for higher-privilege processes).
+    let (username, user_sid, is_elevated) = query_token_user_and_elevation(h);
     sample.username = username;
+    sample.user_sid = user_sid;
     sample.is_elevated = is_elevated;
 
     sample
@@ -258,15 +265,46 @@ pub(crate) fn query_default_cpu_sets(handle: HANDLE) -> Vec<u32> {
     }
 }
 
-/// Queries token elevation and `DOMAIN\User` account name for a process handle.
-pub(crate) fn query_token_user_and_elevation(handle: HANDLE) -> (Option<String>, Option<bool>) {
+/// Queries the Windows Session ID of a process via `ProcessIdToSessionId`.
+pub fn process_session_id(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return Some(0);
+    }
+    let mut session_id: u32 = 0;
+    // SAFETY: `ProcessIdToSessionId` writes into a valid stack `u32`.
+    if unsafe { ProcessIdToSessionId(pid, &mut session_id) }.is_ok() {
+        Some(session_id)
+    } else {
+        None
+    }
+}
+
+/// Converts a Windows `PSID` into its canonical string form (e.g. `"S-1-5-21-..."`) using
+/// `ConvertSidToStringSidW` and frees the OS-allocated buffer via `LocalAllocGuard`.
+pub fn sid_to_string(sid: PSID) -> Option<String> {
+    let mut sid_pwstr = PWSTR::null();
+    // SAFETY: `sid` is valid for the duration of the call; Windows allocates `sid_pwstr` via
+    // `LocalAlloc`, which we immediately wrap in `LocalAllocGuard`.
+    if unsafe { ConvertSidToStringSidW(sid, &mut sid_pwstr) }.is_err() {
+        return None;
+    }
+    // SAFETY: `sid_pwstr.0` was allocated by `ConvertSidToStringSidW` via `LocalAlloc`.
+    let _guard = unsafe { LocalAllocGuard::new(sid_pwstr.0 as *mut core::ffi::c_void) }?;
+    // SAFETY: `sid_pwstr` is a valid null-terminated UTF-16 string owned by `_guard`.
+    unsafe { sid_pwstr.to_string().ok() }
+}
+
+/// Queries token elevation, canonical SID string, and `DOMAIN\User` account name for a process handle.
+pub(crate) fn query_token_user_and_elevation(
+    handle: HANDLE,
+) -> (Option<String>, Option<String>, Option<bool>) {
     let mut raw_token = HANDLE::default();
     // SAFETY: `OpenProcessToken` returns a token handle immediately wrapped in `OwnedHandle`.
     if unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut raw_token) }.is_err() {
-        return (None, None);
+        return (None, None, None);
     }
     let Some(token) = OwnedHandle::from_raw(raw_token) else {
-        return (None, None);
+        return (None, None, None);
     };
 
     // Elevation
@@ -289,11 +327,11 @@ pub(crate) fn query_token_user_and_elevation(handle: HANDLE) -> (Option<String>,
         None
     };
 
-    // User SID -> Account Name
+    // User SID -> Canonical SID String + Account Name
     let mut needed: u32 = 0;
     // SAFETY: Size-query call with `None` buffer.
     let _ = unsafe { GetTokenInformation(token.as_raw(), TokenUser, None, 0, &mut needed) };
-    let username = if needed > 0 && needed < 65_536 {
+    let (username, user_sid) = if needed > 0 && needed < 65_536 {
         let mut buf = vec![0u8; needed as usize];
         // SAFETY: `buf` has exact size `needed` returned by Windows.
         if unsafe {
@@ -309,15 +347,18 @@ pub(crate) fn query_token_user_and_elevation(handle: HANDLE) -> (Option<String>,
         {
             // SAFETY: Buffer contains a valid `TOKEN_USER` struct initialized by `GetTokenInformation`.
             let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-            lookup_sid_account(token_user.User.Sid)
+            (
+                lookup_sid_account(token_user.User.Sid),
+                sid_to_string(token_user.User.Sid),
+            )
         } else {
-            None
+            (None, None)
         }
     } else {
-        None
+        (None, None)
     };
 
-    (username, is_elevated)
+    (username, user_sid, is_elevated)
 }
 
 fn lookup_sid_account(sid: windows::Win32::Security::PSID) -> Option<String> {

@@ -12,12 +12,13 @@ use optimizer_common::AutoMemoryCleanSettings;
 use optimizer_core::{ProcessIdentity, ProcessInfo, SystemMemoryInfo};
 
 /// Stateful policy engine deciding which allowlisted processes are eligible for automatic trimming.
+/// Uses strictly monotonic milliseconds (`u64`) for pressure duration, interval, and cooldown checks.
 #[derive(Debug, Default)]
 pub struct AutoMemoryCleaner {
-    high_pressure_since_ms: Option<i64>,
+    high_pressure_since_mono_ms: Option<u64>,
     in_pressure_state: bool,
-    last_cycle_ms: Option<i64>,
-    per_process_last_clean_ms: HashMap<ProcessIdentity, i64>,
+    last_cycle_mono_ms: Option<u64>,
+    per_process_last_clean_mono_ms: HashMap<ProcessIdentity, u64>,
 }
 
 impl AutoMemoryCleaner {
@@ -25,10 +26,10 @@ impl AutoMemoryCleaner {
         Self::default()
     }
 
-    /// Evaluates current system memory pressure and returns eligible allowlisted process targets.
+    /// Evaluates current system memory pressure using monotonic `mono_ms` and returns eligible targets.
     pub fn evaluate_targets(
         &mut self,
-        now_ms: i64,
+        mono_ms: u64,
         sys_mem: &SystemMemoryInfo,
         processes: &[ProcessInfo],
         settings: &AutoMemoryCleanSettings,
@@ -36,11 +37,11 @@ impl AutoMemoryCleaner {
     ) -> Vec<ProcessInfo> {
         // Prune exited processes from cooldown tracker.
         let live_ids: HashSet<ProcessIdentity> = processes.iter().map(|p| p.identity).collect();
-        self.per_process_last_clean_ms
+        self.per_process_last_clean_mono_ms
             .retain(|id, _| live_ids.contains(id));
 
         if !settings.enabled || settings.allowed_processes.is_empty() {
-            self.high_pressure_since_ms = None;
+            self.high_pressure_since_mono_ms = None;
             self.in_pressure_state = false;
             return Vec::new();
         }
@@ -52,33 +53,32 @@ impl AutoMemoryCleaner {
             <= (settings.memory_threshold_pct - settings.hysteresis_pct)
             && (settings.min_available_mb == 0 || avail_mb >= settings.min_available_mb + 256);
 
-        let duration_ms = (settings.duration_secs as i64) * 1000;
+        let duration_ms = settings.duration_secs.saturating_mul(1000);
 
         if !self.in_pressure_state {
             if exceeds_trigger {
-                let since = *self.high_pressure_since_ms.get_or_insert(now_ms);
-                if now_ms - since >= duration_ms {
+                let since = *self.high_pressure_since_mono_ms.get_or_insert(mono_ms);
+                if mono_ms.saturating_sub(since) >= duration_ms {
                     self.in_pressure_state = true;
                 } else {
                     return Vec::new();
                 }
             } else {
-                self.high_pressure_since_ms = None;
+                self.high_pressure_since_mono_ms = None;
                 return Vec::new();
             }
         } else if below_hysteresis {
             self.in_pressure_state = false;
-            self.high_pressure_since_ms = None;
+            self.high_pressure_since_mono_ms = None;
             return Vec::new();
         }
 
         // Enforce global cycle interval.
-        let interval_ms = (settings.interval_secs as i64) * 1000;
-        if let Some(last) = self.last_cycle_ms {
-            if now_ms - last < interval_ms {
+        let interval_ms = settings.interval_secs.saturating_mul(1000);
+        if let Some(last) = self.last_cycle_mono_ms
+            && mono_ms.saturating_sub(last) < interval_ms {
                 return Vec::new();
             }
-        }
 
         let allowed: HashSet<String> = settings
             .allowed_processes
@@ -93,7 +93,7 @@ impl AutoMemoryCleaner {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let cooldown_ms = (settings.cooldown_secs as i64) * 1000;
+        let cooldown_ms = settings.cooldown_secs.saturating_mul(1000);
         let mut targets = Vec::new();
 
         for proc_info in processes {
@@ -111,11 +111,10 @@ impl AutoMemoryCleaner {
                 continue;
             }
 
-            if let Some(&last_clean) = self.per_process_last_clean_ms.get(&proc_info.identity) {
-                if now_ms - last_clean < cooldown_ms {
+            if let Some(&last_clean) = self.per_process_last_clean_mono_ms.get(&proc_info.identity)
+                && mono_ms.saturating_sub(last_clean) < cooldown_ms {
                     continue;
                 }
-            }
 
             // Skip processes with trivial working sets (< 16 MiB) to avoid pointless page faults.
             if proc_info.working_set_bytes < 16 * 1024 * 1024 {
@@ -126,9 +125,9 @@ impl AutoMemoryCleaner {
         }
 
         if !targets.is_empty() {
-            self.last_cycle_ms = Some(now_ms);
+            self.last_cycle_mono_ms = Some(mono_ms);
             for t in &targets {
-                self.per_process_last_clean_ms.insert(t.identity, now_ms);
+                self.per_process_last_clean_mono_ms.insert(t.identity, mono_ms);
             }
         }
 
@@ -185,6 +184,8 @@ mod tests {
             cpu_sets: vec![],
             affinity_mask: None,
             username: None,
+            user_sid: None,
+            session_id: Some(1),
             is_elevated: Some(false),
             is_critical: false,
             is_protected: false,
@@ -198,15 +199,17 @@ mod tests {
     #[test]
     fn enforces_duration_hysteresis_cooldown_and_allowlist() {
         let mut cleaner = AutoMemoryCleaner::new();
-        let mut cfg = AutoMemoryCleanSettings::default();
-        cfg.enabled = true;
-        cfg.memory_threshold_pct = 85.0;
-        cfg.hysteresis_pct = 5.0;
-        cfg.duration_secs = 10;
-        cfg.interval_secs = 60;
-        cfg.cooldown_secs = 120;
-        cfg.allowed_processes = vec!["chrome.exe".into()];
-        cfg.excluded_processes = vec!["postgres.exe".into()];
+        let cfg = AutoMemoryCleanSettings {
+            enabled: true,
+            memory_threshold_pct: 85.0,
+            hysteresis_pct: 5.0,
+            duration_secs: 10,
+            interval_secs: 60,
+            cooldown_secs: 120,
+            allowed_processes: vec!["chrome.exe".into()],
+            excluded_processes: vec!["postgres.exe".into()],
+            ..Default::default()
+        };
 
         let procs = vec![
             mk_proc(100, "chrome.exe", 512),

@@ -103,8 +103,8 @@ pub fn query_system_cpu_sets() -> Result<Vec<CpuSetInfo>> {
     if let (Some(min_eff), Some(max_eff)) = (
         raw_sets.iter().map(|c| c.efficiency_class).min(),
         raw_sets.iter().map(|c| c.efficiency_class).max(),
-    ) {
-        if max_eff > min_eff {
+    )
+        && max_eff > min_eff {
             for cpu in &mut raw_sets {
                 cpu.core_type = if cpu.efficiency_class == max_eff {
                     CpuCoreEfficiency::Performance
@@ -113,7 +113,6 @@ pub fn query_system_cpu_sets() -> Result<Vec<CpuSetInfo>> {
                 };
             }
         }
-    }
 
     Ok(raw_sets)
 }

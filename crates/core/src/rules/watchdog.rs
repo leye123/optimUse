@@ -55,10 +55,11 @@ pub fn validate_watchdog_rule(rule: &WatchdogRule) -> Result<()> {
 }
 
 /// Stateful per-process duration & cooldown evaluator for Watchdog rules.
+/// Uses strictly monotonic milliseconds (`u64`) to prevent wall-clock jump hazards.
 #[derive(Debug, Default)]
 pub struct WatchdogEvaluator {
-    exceeded_since_ms: HashMap<(ProcessIdentity, String), i64>,
-    last_triggered_ms: HashMap<(ProcessIdentity, String), i64>,
+    exceeded_since_mono_ms: HashMap<(ProcessIdentity, String), u64>,
+    last_triggered_mono_ms: HashMap<(ProcessIdentity, String), u64>,
 }
 
 impl WatchdogEvaluator {
@@ -66,10 +67,10 @@ impl WatchdogEvaluator {
         Self::default()
     }
 
-    /// Evaluates one monitoring tick and returns all rules firing on this tick.
+    /// Evaluates one monitoring tick using monotonic `mono_ms` and returns rules firing on this tick.
     pub fn evaluate(
         &mut self,
-        now_ms: i64,
+        mono_ms: u64,
         rules: &[WatchdogRule],
         processes: &[ProcessInfo],
         self_pid: u32,
@@ -81,9 +82,9 @@ impl WatchdogEvaluator {
             .map(|r| r.id.as_str())
             .collect();
 
-        self.exceeded_since_ms
+        self.exceeded_since_mono_ms
             .retain(|(id, rid), _| live_ids.contains(id) && active_rule_ids.contains(rid.as_str()));
-        self.last_triggered_ms
+        self.last_triggered_mono_ms
             .retain(|(id, rid), _| live_ids.contains(id) && active_rule_ids.contains(rid.as_str()));
 
         let mut triggers = Vec::new();
@@ -91,8 +92,8 @@ impl WatchdogEvaluator {
         for rule in rules.iter().filter(|r| r.enabled) {
             let target = rule.process_name.trim();
             let match_all = target == "*";
-            let dur_ms = (rule.duration_secs.max(1) as i64) * 1000;
-            let cooldown_ms = (rule.cooldown_secs.max(10) as i64) * 1000;
+            let dur_ms = rule.duration_secs.max(1).saturating_mul(1000);
+            let cooldown_ms = rule.cooldown_secs.max(10).saturating_mul(1000);
 
             for proc_info in processes {
                 if proc_info.is_protected
@@ -117,22 +118,21 @@ impl WatchdogEvaluator {
 
                 let key = (proc_info.identity, rule.id.clone());
                 if observed < rule.threshold {
-                    self.exceeded_since_ms.remove(&key);
+                    self.exceeded_since_mono_ms.remove(&key);
                     continue;
                 }
 
-                let since = *self.exceeded_since_ms.entry(key.clone()).or_insert(now_ms);
-                if now_ms - since < dur_ms {
+                let since = *self.exceeded_since_mono_ms.entry(key.clone()).or_insert(mono_ms);
+                if mono_ms.saturating_sub(since) < dur_ms {
                     continue;
                 }
 
-                if let Some(&last) = self.last_triggered_ms.get(&key) {
-                    if now_ms - last < cooldown_ms {
+                if let Some(&last) = self.last_triggered_mono_ms.get(&key)
+                    && mono_ms.saturating_sub(last) < cooldown_ms {
                         continue;
                     }
-                }
 
-                self.last_triggered_ms.insert(key, now_ms);
+                self.last_triggered_mono_ms.insert(key, mono_ms);
                 triggers.push(WatchdogTrigger {
                     rule: rule.clone(),
                     process: proc_info.clone(),
@@ -170,6 +170,8 @@ mod tests {
             cpu_sets: vec![],
             affinity_mask: None,
             username: None,
+            user_sid: None,
+            session_id: Some(1),
             is_elevated: Some(false),
             is_critical: false,
             is_protected: false,

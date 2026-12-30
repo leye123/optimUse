@@ -36,6 +36,20 @@ export interface CpuAffinityInfo {
   uses_cpu_sets: boolean;
 }
 
+export type OperationStatus =
+  | 'success'
+  | 'partial_success'
+  | 'failed'
+  | 'unsupported'
+  | 'access_denied'
+  | 'process_exited';
+
+export type MetricStatus<T> =
+  | { state: 'valid'; value: T }
+  | { state: 'unavailable' }
+  | { state: 'stale' }
+  | { state: 'error'; value: string };
+
 export interface ProcessInfo {
   identity: ProcessIdentity;
   pid: number;
@@ -55,6 +69,8 @@ export interface ProcessInfo {
   cpu_sets: number[];
   affinity_mask: number | null;
   username: string | null;
+  user_sid?: string | null;
+  session_id?: number | null;
   is_elevated: boolean | null;
   is_critical: boolean;
   is_protected: boolean;
@@ -247,6 +263,8 @@ export interface TopProcessSummary {
 export interface SystemSnapshot {
   timestamp_ms: number;
   total_cpu_usage_pct: number;
+  cpu_metric_healthy?: boolean;
+  cpu_metric_status?: MetricStatus<number> | null;
   cpu_frequency_mhz: number;
   per_core_usage: CoreUsage[];
   memory: SystemMemoryInfo;
@@ -311,6 +329,8 @@ export interface DynamicSchedulerSnapshot {
   system_in_high_load: boolean;
   throttled_count: number;
   throttled_pids: number[];
+  metric_healthy?: boolean;
+  metric_status_detail?: string | null;
 }
 
 export interface DynamicSchedulerSettings {
@@ -443,6 +463,8 @@ export interface ServiceStatusInfo {
   dynamic_scheduler_dry_run: boolean;
   active_performance_mode: string;
   foreground_pid_synced?: boolean;
+  monitor_healthy?: boolean;
+  monitor_status_detail?: string | null;
 }
 
 export type ServiceControlAction =
@@ -464,6 +486,7 @@ export interface OperationLogEntry {
   before_value: string | null;
   after_value: string | null;
   success: boolean;
+  status?: OperationStatus | null;
   dry_run: boolean;
   error_message: string | null;
   actor: string;

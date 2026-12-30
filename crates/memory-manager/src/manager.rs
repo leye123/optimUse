@@ -324,10 +324,10 @@ impl<M: MemoryPlatform> MemoryManager<M> {
         (bulk, log)
     }
 
-    /// Evaluates automatic memory cleaning rules on a periodic tick and trims eligible targets.
+    /// Evaluates automatic memory cleaning rules on a periodic tick using monotonic `mono_ms`.
     pub fn tick_auto_clean(
         &self,
-        now_ms: i64,
+        mono_ms: u64,
         sys_mem: &SystemMemoryInfo,
         processes: &[ProcessInfo],
         settings: &AutoMemoryCleanSettings,
@@ -336,7 +336,7 @@ impl<M: MemoryPlatform> MemoryManager<M> {
             let mut guard = self.state.lock();
             guard
                 .auto_cleaner
-                .evaluate_targets(now_ms, sys_mem, processes, settings, self.self_pid)
+                .evaluate_targets(mono_ms, sys_mem, processes, settings, self.self_pid)
         };
 
         let mut outcomes = Vec::with_capacity(targets.len());

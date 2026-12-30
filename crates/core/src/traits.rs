@@ -5,6 +5,7 @@ use optimizer_common::Result;
 use crate::models::{
     CpuAffinityInfo, CpuSetInfo, DiskInfo, PowerPlanInfo, PriorityClass, ProcessIdentity,
     ProcessMemorySnapshot, RawProcessSample, SystemMemoryInfo, SystemStaticInfo,
+    ThreadOperationResult,
 };
 
 /// Abstraction over OS process enumeration and mutation primitives.
@@ -29,11 +30,11 @@ pub trait ProcessPlatform: Send + Sync {
     /// Terminates a non-critical process cleanly via `TerminateProcess`.
     fn terminate_process(&self, identity: ProcessIdentity) -> Result<()>;
 
-    /// Suspends all threads of a target process (when permitted by OS and target).
-    fn suspend_process(&self, identity: ProcessIdentity) -> Result<()>;
+    /// Suspends all accessible threads of a target process, returning detailed per-thread counts.
+    fn suspend_process(&self, identity: ProcessIdentity) -> Result<ThreadOperationResult>;
 
-    /// Resumes all threads of a previously suspended process.
-    fn resume_process(&self, identity: ProcessIdentity) -> Result<()>;
+    /// Resumes suspended threads of a target process, distinguishing already-running (skipped) threads.
+    fn resume_process(&self, identity: ProcessIdentity) -> Result<ThreadOperationResult>;
 
     /// Opens the containing folder of the executable in Explorer (desktop context only).
     fn open_process_folder(&self, exe_path: &str) -> Result<()>;

@@ -171,8 +171,14 @@ export const messages = {
       cleanNow: '清理选中进程工作集',
       autoCleanTitle: '自动内存清理策略 (默认关闭)',
       autoCleanDesc:
-        '仅对您明确配置在允许名单中的非系统进程执行，具备持续时间与迟滞防抖动保护，绝不无差别清理系统进程。',
+        '默认采用「批量清理全部非受保护用户进程工作集」策略，触发后自动跳过关键进程、Session 0 系统服务与排除名单，并具备持续时长与迟滞防抖保护。',
+      autoCleanDescAllowlist:
+        '当前为「仅清理允许名单进程」模式，仅对您明确配置在允许名单中的非系统进程执行工作集清理。',
       enableAuto: '启用自动清理',
+      cleanScope: '自动清理范围',
+      scopeAllUser: '一键批量清理用户进程工作集（默认）',
+      scopeAllowlist: '仅清理允许名单进程',
+      autoMinWsMb: '最小工作集门槛 (MiB)',
       thresholdPct: '内存使用率阈值 (%)',
       hysteresisPct: '迟滞回落幅度 (%)',
       durationSecs: '持续高占用时长 (秒)',
@@ -606,8 +612,14 @@ export const messages = {
       cleanNow: 'Clean Selected Process',
       autoCleanTitle: 'Automatic Memory Cleaning (Default OFF)',
       autoCleanDesc:
-        'Operates strictly on explicitly allowlisted non-system processes using sustained pressure duration and hysteresis.',
+        'Defaults to bulk-cleaning all eligible non-protected user process working sets (automatically skipping critical processes, Session 0 services, and excluded processes) with sustained duration & hysteresis protection.',
+      autoCleanDescAllowlist:
+        'Allowlist mode: trims working sets strictly for non-system processes explicitly added to Allowed Processes.',
       enableAuto: 'Enable Auto Clean',
+      cleanScope: 'Cleaning Scope',
+      scopeAllUser: 'Bulk Clean User Process Working Sets (Default)',
+      scopeAllowlist: 'Allowlist Processes Only',
+      autoMinWsMb: 'Min Working Set (MiB)',
       thresholdPct: 'Memory Threshold (%)',
       hysteresisPct: 'Hysteresis Drop (%)',
       durationSecs: 'Sustained Duration (s)',

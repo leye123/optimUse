@@ -38,6 +38,8 @@ const defaultConfig = (): AppConfig => ({
   },
   auto_memory_clean: {
     enabled: false,
+    clean_scope: 'all_user_processes',
+    min_working_set_mb: 16,
     memory_threshold_pct: 85,
     hysteresis_pct: 5,
     duration_secs: 15,
@@ -73,7 +75,7 @@ export const useAppStore = defineStore('app', () => {
   const config = ref<AppConfig>(defaultConfig());
   const serviceStatus = ref<ServiceStatusInfo | null>(null);
   const staticInfo = ref<SystemStaticInfo | null>(null);
-  const appVersion = ref('0.2.0');
+  const appVersion = ref('0.2.1');
   const initialized = ref(false);
 
   // Online update state
@@ -92,11 +94,15 @@ export const useAppStore = defineStore('app', () => {
         backend.getAppConfig(),
         backend.getServiceStatus(),
         backend.getSystemStaticInfo(),
-        backend.getAppVersion().catch(() => '0.2.0'),
+        backend.getAppVersion().catch(() => '0.2.1'),
       ]);
       config.value = {
         ...defaultConfig(),
         ...cfg,
+        auto_memory_clean: {
+          ...defaultConfig().auto_memory_clean,
+          ...(cfg.auto_memory_clean ?? {}),
+        },
         updates: {
           ...defaultConfig().updates,
           ...(cfg.updates ?? {}),

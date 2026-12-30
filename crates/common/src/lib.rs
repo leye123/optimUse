@@ -11,8 +11,8 @@ pub mod protection;
 
 pub use clock::{utc_now_ms, MonotonicClock};
 pub use config::{
-    is_valid_github_repo, AppConfig, AutoMemoryCleanSettings, DynamicSchedulerSettings,
-    ProcessTablePreferences, UpdateSettings, DEFAULT_UPDATE_GITHUB_REPO,
+    is_valid_github_repo, AppConfig, AutoMemoryCleanScope, AutoMemoryCleanSettings,
+    DynamicSchedulerSettings, ProcessTablePreferences, UpdateSettings, DEFAULT_UPDATE_GITHUB_REPO,
 };
 pub use error::{OptimizerError, Result};
 pub use logging::{init_logging, LogGuard};

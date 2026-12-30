@@ -5,7 +5,7 @@
 ; Then compile with: iscc installer\SystemOptimizer.iss
 
 #define MyAppName "Rust System Optimizer"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #define MyAppPublisher "leye123 & Rust System Optimizer Contributors"
 #define MyAppExeName "SystemOptimizer.exe"
 #define MyServiceExeName "SystemOptimizerService.exe"

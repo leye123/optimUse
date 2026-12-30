@@ -123,7 +123,7 @@ cargo build --release --workspace
 powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
 ```
 
-生成的独立安装包位于 `target\installer\RustSystemOptimizer-0.2.0-x64-Setup.exe`（版本号自动从 `Cargo.toml` 读取，附 `.sha256` 校验文件），支持：
+生成的独立安装包位于 `target\installer\RustSystemOptimizer-0.2.1-x64-Setup.exe`（版本号自动从 `Cargo.toml` 读取，附 `.sha256` 校验文件），支持：
 - 中/英文双语向导、自定义安装目录、开始菜单与桌面快捷方式；
 - 可选自动注册并启动 `RustSystemOptimizerService` 后台服务（覆盖升级时自动安全停止旧服务并迁移配置）；
 - 注册至 Windows「设置 → 应用」列表，支持完整一键卸载并可选择是否保留或清除规则/历史数据库；

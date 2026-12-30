@@ -347,8 +347,12 @@ export interface DynamicSchedulerSettings {
   whitelist: string[];
 }
 
+export type AutoMemoryCleanScope = 'all_user_processes' | 'allowlist_only';
+
 export interface AutoMemoryCleanSettings {
   enabled: boolean;
+  clean_scope: AutoMemoryCleanScope;
+  min_working_set_mb: number;
   memory_threshold_pct: number;
   hysteresis_pct: number;
   duration_secs: number;

@@ -1,14 +1,16 @@
 //! Hysteresis + duration + cooldown automatic working set cleaning policy.
 //!
-//! Strictly conservative:
+//! Safety guarantees:
 //! - Disabled by default (`settings.enabled == false`).
-//! - Only targets processes explicitly listed in `settings.allowed_processes`.
-//! - Never cleans protected, critical, excluded, or self processes.
+//! - Defaults to `AutoMemoryCleanScope::AllUserProcesses` (trimming eligible non-protected,
+//!   non-excluded interactive user processes above `min_working_set_mb`), with an optional
+//!   `AllowlistOnly` mode for strict explicit process filtering.
+//! - Never cleans protected, critical, Session 0 service, excluded, or self processes.
 //! - Requires sustained pressure duration and hysteresis release to prevent thrashing.
 
 use std::collections::{HashMap, HashSet};
 
-use optimizer_common::AutoMemoryCleanSettings;
+use optimizer_common::{AutoMemoryCleanScope, AutoMemoryCleanSettings};
 use optimizer_core::{ProcessIdentity, ProcessInfo, SystemMemoryInfo};
 
 /// Stateful policy engine deciding which allowlisted processes are eligible for automatic trimming.
@@ -40,7 +42,11 @@ impl AutoMemoryCleaner {
         self.per_process_last_clean_mono_ms
             .retain(|id, _| live_ids.contains(id));
 
-        if !settings.enabled || settings.allowed_processes.is_empty() {
+        let allowlist_empty_in_allowlist_mode = settings.clean_scope
+            == AutoMemoryCleanScope::AllowlistOnly
+            && settings.allowed_processes.is_empty();
+
+        if !settings.enabled || allowlist_empty_in_allowlist_mode {
             self.high_pressure_since_mono_ms = None;
             self.in_pressure_state = false;
             return Vec::new();
@@ -94,6 +100,7 @@ impl AutoMemoryCleaner {
             .collect();
 
         let cooldown_ms = settings.cooldown_secs.saturating_mul(1000);
+        let min_ws_bytes = settings.min_working_set_mb.max(1).saturating_mul(1024 * 1024);
         let mut targets = Vec::new();
 
         for proc_info in processes {
@@ -107,17 +114,32 @@ impl AutoMemoryCleaner {
             }
 
             let lower_name = proc_info.name.to_ascii_lowercase();
-            if !allowed.contains(&lower_name) || excluded.contains(&lower_name) {
+            if excluded.contains(&lower_name) {
                 continue;
             }
 
-            if let Some(&last_clean) = self.per_process_last_clean_mono_ms.get(&proc_info.identity)
-                && mono_ms.saturating_sub(last_clean) < cooldown_ms {
-                    continue;
+            match settings.clean_scope {
+                AutoMemoryCleanScope::AllUserProcesses => {
+                    // Never automatically bulk-clean Session 0 Windows services.
+                    if proc_info.session_id == Some(0) {
+                        continue;
+                    }
                 }
+                AutoMemoryCleanScope::AllowlistOnly => {
+                    if !allowed.contains(&lower_name) {
+                        continue;
+                    }
+                }
+            }
 
-            // Skip processes with trivial working sets (< 16 MiB) to avoid pointless page faults.
-            if proc_info.working_set_bytes < 16 * 1024 * 1024 {
+            if let Some(&last_clean) = self.per_process_last_clean_mono_ms.get(&proc_info.identity)
+                && mono_ms.saturating_sub(last_clean) < cooldown_ms
+            {
+                continue;
+            }
+
+            // Skip processes below the configured minimum working set threshold to avoid pointless page faults.
+            if proc_info.working_set_bytes < min_ws_bytes {
                 continue;
             }
 
@@ -197,10 +219,46 @@ mod tests {
     }
 
     #[test]
+    fn default_bulk_scope_cleans_all_eligible_user_processes_respecting_exclusions_and_session0() {
+        let mut cleaner = AutoMemoryCleaner::new();
+        let cfg = AutoMemoryCleanSettings {
+            enabled: true,
+            memory_threshold_pct: 85.0,
+            hysteresis_pct: 5.0,
+            duration_secs: 10,
+            interval_secs: 60,
+            cooldown_secs: 120,
+            min_working_set_mb: 32,
+            excluded_processes: vec!["postgres.exe".into()],
+            ..Default::default()
+        };
+        assert_eq!(cfg.clean_scope, AutoMemoryCleanScope::AllUserProcesses);
+
+        let mut svc_proc = mk_proc(400, "customsvc.exe", 256);
+        svc_proc.session_id = Some(0);
+        let procs = vec![
+            mk_proc(100, "chrome.exe", 512),
+            mk_proc(200, "notepad.exe", 128),
+            mk_proc(250, "tiny.exe", 8), // below 32 MiB threshold
+            mk_proc(300, "postgres.exe", 1024), // excluded
+            svc_proc, // Session 0 service -> skipped
+        ];
+
+        assert!(cleaner
+            .evaluate_targets(0, &mk_mem(88.0, 2000), &procs, &cfg, 9999)
+            .is_empty());
+
+        let targets = cleaner.evaluate_targets(10_000, &mk_mem(88.0, 2000), &procs, &cfg, 9999);
+        let names: Vec<&str> = targets.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["chrome.exe", "notepad.exe"]);
+    }
+
+    #[test]
     fn enforces_duration_hysteresis_cooldown_and_allowlist() {
         let mut cleaner = AutoMemoryCleaner::new();
         let cfg = AutoMemoryCleanSettings {
             enabled: true,
+            clean_scope: AutoMemoryCleanScope::AllowlistOnly,
             memory_threshold_pct: 85.0,
             hysteresis_pct: 5.0,
             duration_secs: 10,

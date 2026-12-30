@@ -20,7 +20,7 @@ SetCompressor /SOLID lzma
 !define APP_NAME "Rust System Optimizer"
 !define APP_DISPLAY_ZH "Rust 系统优化工具"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.2.0"
+  !define APP_VERSION "0.2.1"
 !endif
 !define APP_PUBLISHER "leye123 & Rust System Optimizer Contributors"
 !define APP_URL "https://github.com/leye123/optimUse"

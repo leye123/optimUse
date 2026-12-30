@@ -154,13 +154,31 @@
         </n-space>
       </n-card>
 
-      <!-- Auto Memory Cleaning Config (Default OFF) -->
+      <!-- Auto Memory Cleaning Config (Default OFF, Scope defaults to Bulk User Processes) -->
       <n-card size="small" :title="t.memory.autoCleanTitle">
         <n-space vertical size="small">
-          <n-text depth="3" style="font-size: 12px">{{ t.memory.autoCleanDesc }}</n-text>
+          <n-text depth="3" style="font-size: 12px">
+            {{
+              autoForm.clean_scope === 'allowlist_only'
+                ? t.memory.autoCleanDescAllowlist
+                : t.memory.autoCleanDesc
+            }}
+          </n-text>
           <n-form label-placement="left" label-width="180" size="small">
             <n-form-item :label="t.memory.enableAuto">
               <n-switch v-model:value="autoForm.enabled" />
+            </n-form-item>
+            <n-form-item :label="t.memory.cleanScope">
+              <n-select
+                v-model:value="autoForm.clean_scope"
+                :options="[
+                  { label: t.memory.scopeAllUser, value: 'all_user_processes' },
+                  { label: t.memory.scopeAllowlist, value: 'allowlist_only' },
+                ]"
+              />
+            </n-form-item>
+            <n-form-item :label="t.memory.autoMinWsMb">
+              <n-input-number v-model:value="autoForm.min_working_set_mb" :min="1" :max="4096" />
             </n-form-item>
             <n-form-item :label="t.memory.thresholdPct">
               <n-input-number v-model:value="autoForm.memory_threshold_pct" :min="50" :max="98" />
@@ -180,7 +198,7 @@
             <n-form-item :label="t.memory.minAvailMb">
               <n-input-number v-model:value="autoForm.min_available_mb" :min="0" :step="256" />
             </n-form-item>
-            <n-form-item :label="t.memory.allowedProcs">
+            <n-form-item v-if="autoForm.clean_scope === 'allowlist_only'" :label="t.memory.allowedProcs">
               <n-dynamic-tags v-model:value="autoForm.allowed_processes" />
             </n-form-item>
             <n-form-item :label="t.memory.excludedProcs">

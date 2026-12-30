@@ -102,12 +102,28 @@ impl Default for DynamicSchedulerSettings {
     }
 }
 
+/// Target process selection scope for automatic working set memory cleaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoMemoryCleanScope {
+    /// Automatically trim all eligible non-protected, non-excluded interactive user processes
+    /// (matching the One-Click Bulk User Process Working Set Cleaning behavior).
+    #[default]
+    AllUserProcesses,
+    /// Trim strictly processes explicitly listed in `allowed_processes`.
+    AllowlistOnly,
+}
+
 /// Configuration for automatic working set memory cleaning.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AutoMemoryCleanSettings {
     /// Master switch — OFF by default for conservative safety.
     pub enabled: bool,
+    /// Target selection mode: defaults to bulk cleaning all non-protected user processes.
+    pub clean_scope: AutoMemoryCleanScope,
+    /// Minimum process working set (MiB) required before automatic trimming is attempted.
+    pub min_working_set_mb: u64,
     /// System physical memory load threshold (%) required to trigger cleaning.
     pub memory_threshold_pct: f32,
     /// Hysteresis drop (%) below threshold required to reset the sustained high-memory state.
@@ -120,10 +136,9 @@ pub struct AutoMemoryCleanSettings {
     pub min_available_mb: u64,
     /// Per-process cooldown (seconds) between automatic working set trims.
     pub cooldown_secs: u64,
-    /// Explicit process names allowed for automatic working set cleaning.
-    /// Automatic cleaning NEVER trims arbitrary system processes outside this list.
+    /// Explicit process names allowed when `clean_scope == AllowlistOnly`.
     pub allowed_processes: Vec<String>,
-    /// Processes explicitly excluded even if matched elsewhere.
+    /// Processes explicitly excluded under all cleaning scopes.
     pub excluded_processes: Vec<String>,
 }
 
@@ -131,6 +146,8 @@ impl Default for AutoMemoryCleanSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            clean_scope: AutoMemoryCleanScope::AllUserProcesses,
+            min_working_set_mb: 16,
             memory_threshold_pct: 85.0,
             hysteresis_pct: 5.0,
             duration_secs: 15,
@@ -261,6 +278,8 @@ impl AppConfig {
             self.dynamic_scheduler.cooldown_secs.clamp(5, 3600);
 
         // Auto memory clean safety bounds
+        self.auto_memory_clean.min_working_set_mb =
+            self.auto_memory_clean.min_working_set_mb.clamp(1, 4096);
         self.auto_memory_clean.memory_threshold_pct =
             self.auto_memory_clean.memory_threshold_pct.clamp(50.0, 98.0);
         self.auto_memory_clean.hysteresis_pct =
@@ -335,6 +354,11 @@ mod tests {
         assert_eq!(loaded.dynamic_scheduler.system_cpu_restore_pct, 75.0);
         assert_eq!(loaded.language, "zh-CN");
         assert!(!loaded.auto_memory_clean.enabled);
+        assert_eq!(
+            loaded.auto_memory_clean.clean_scope,
+            AutoMemoryCleanScope::AllUserProcesses
+        );
+        assert_eq!(loaded.auto_memory_clean.min_working_set_mb, 16);
         assert!(loaded.dynamic_scheduler.dry_run);
         assert!(!loaded.updates.auto_check_on_startup);
         assert_eq!(loaded.updates.github_repo, DEFAULT_UPDATE_GITHUB_REPO);

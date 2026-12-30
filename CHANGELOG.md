@@ -2,6 +2,14 @@
 
 All notable changes to **Rust System Optimizer** are documented in this file.
 
+## [0.2.1] - 2026-12-30
+
+### Memory Management Improvements
+- **Auto Memory Cleaning defaults to Bulk User Process Cleaning (`AutoMemoryCleanScope::AllUserProcesses`)**:
+  - Automatic memory cleaning no longer requires manually adding every application to an allowlist before taking effect.
+  - Added selectable cleaning scope in the Memory Management page: **Bulk Clean User Process Working Sets (Default)** and **Allowlist Processes Only**, plus a configurable **Min Working Set (MiB)** threshold (default `16 MiB`).
+  - Strictly preserves all safety boundaries under bulk auto-cleaning: always skips Windows critical/protected processes, Session 0 Windows services, self, user-excluded processes, and processes within cooldown.
+
 ## [0.2.0] - 2026-12-30
 
 ### Security (P0 Hardening)

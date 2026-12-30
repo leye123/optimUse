@@ -1,8 +1,11 @@
 # Rust System Optimizer
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6.svg)](https://github.com/leye123/optimUse)
+
 一款基于 **Rust + Win32 原生 API + Tauri 2 + Vue 3 + TypeScript** 开发的 Windows 10 / 11 x64 系统资源管理与性能优化软件。
 
-本项目借鉴了 Process Lasso（进程优先级、CPU Sets 调度、自动化规则、动态 CPU 负载均衡、性能模式）与 Mem Reduct（系统/进程内存监控、工作集清理与自动策略）的公开功能定位，全部算法、系统封装、通信协议与图形界面均为独立从零实现。
+本项目参考了 [Process Lasso](https://bitsum.com/processlasso/)（进程优先级、CPU Sets 调度、自动化规则、动态 CPU 负载均衡、性能模式）与 [Mem Reduct](https://github.com/henrypp/memreduct)（系统/进程内存监控、工作集清理、托盘内存状态指示与自动策略）的公开功能定位与交互思路，全部算法、系统封装、通信协议与图形界面均为独立从零实现，并基于 **MIT 协议** 开源。
 
 ---
 
@@ -16,7 +19,8 @@
 - **进程管理与多核 CPU Sets**：基于 `ProcessIdentity(pid, creation_time_100ns)` 彻底规避 PID 重用；支持 `SetPriorityClass` 写后回读确认、`GetSystemCpuSetInformation` / `SetProcessDefaultCpuSets`（支持 >64 逻辑处理器与 Intel 混合架构 P-Core/E-Core 识别）以及一键恢复原始配置。
 - **独立动态 CPU 调度器（类 ProBalance）**：完整状态机（`Normal -> CandidateObserved -> Throttled -> Cooldown`），支持系统负载与恢复迟滞、前台窗口保护、白名单、冷却时间，**默认开启 Dry Run 预览模式**。
 - **透明安全的内存管理**：严格区分 Physical、Working Set、Private Bytes、Commit、Pagefile、System Cache 与 Kernel Pool；第一版仅使用公开 API（`GlobalMemoryStatusEx`、`GetPerformanceInfo`、`GetProcessMemoryInfo`、`EmptyWorkingSet`），拒绝使用未公开 Native API 修改全局页面列表；自动清理默认关闭且仅作用于用户明确允许的非系统进程。
-- **SQLite 持久化与批量写入**：版本化表迁移、异步批量事务写入（避免每秒高频单条提交）、自动过期数据清理与 JSON 导出。
+- **SQLite 持久化与批量写入**：版本化表迁移、异步批量事务写入（避免每秒高频单条提交）、自动过期数据清理与 JSON / CSV 导出。
+- **安全的在线版本更新**：默认关闭联网自动检查，由用户按需触发或在设置中开启；仅通过桌面客户端访问 GitHub Releases API（后台服务不联网），自动匹配 Windows x64 安装包与 `.sha256` 校验文件，下载后强制校验 SHA-256 哈希再拉起安装向导。
 
 ---
 
@@ -217,3 +221,42 @@ npm run build
 - [架构设计文档](docs/ARCHITECTURE.md)
 - [Windows API 实现与权限说明](docs/WINDOWS_API.md)
 - [用户操作手册](docs/USER_MANUAL.md)
+
+---
+
+## 在线版本更新与 GitHub Release 发布规范
+
+本软件内置基于 GitHub Releases（默认仓库 `leye123/optimUse`）的在线更新模块，设计遵循以下安全与隐私边界：
+
+1. **默认不联网**：启动时自动检查更新默认关闭，且更新请求仅发送标准 HTTP `User-Agent`，**绝不上传**任何进程列表、硬件信息或个人数据；后台 Windows Service 进程永远不发起外网请求。
+2. **安全下载与 SHA-256 强校验**：下载域名严格白名单限制在受信任的 GitHub 发布域名（HTTPS）；若 Release 附带同名 `.sha256` 文件，软件会在流式下载完成后强制比对 SHA-256，不匹配将自动删除损坏文件并拒绝执行。
+3. **发布新版本到 GitHub Release 的标准流程**：
+   - 更新版本号：`Cargo.toml`（`[workspace.package].version`）、`apps/desktop/src-tauri/tauri.conf.json`（`version`）与 `frontend/package.json`（`version`）。
+   - 执行一键构建与打包脚本：
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1 -RebuildBinaries
+     ```
+   - 在 GitHub 仓库创建对应的 Release（Tag 形如 `v0.2.0`），将 `target\installer\` 下生成的两份产物一并上传为 Release Assets：
+     - `RustSystemOptimizer-<version>-x64-Setup.exe`
+     - `RustSystemOptimizer-<version>-x64-Setup.exe.sha256`
+
+---
+
+## 参考项目与致谢
+
+本项目在功能规划与桌面交互设计上参考了以下优秀软件的公开特性，特此致谢：
+
+| 参考项目 | 作者 / 维护者 | 项目地址 | 参考定位 |
+| --- | --- | --- | --- |
+| **Process Lasso** | Bitsum Technologies | https://bitsum.com/processlasso/ | 进程优先级、CPU Sets/亲和性、自动化规则、类 ProBalance 动态 CPU 调度、性能/游戏模式等公开功能定位 |
+| **Mem Reduct** | Henry++ | https://github.com/henrypp/memreduct | 系统/进程内存监控、工作集清理交互、托盘实时内存占用展示与自动清理策略等公开功能定位 |
+
+> **独立实现声明**：本项目采用完全独立的净室（Clean-Room）工程实现，所有 Rust 系统封装、动态调度算法、内存清理逻辑、IPC 协议与前端界面均从零独立编写，仅调用微软公开文档化的 Win32 API，不包含上述软件的任何源码、专有算法实现或受版权保护的资源。
+
+同时感谢开源社区提供的基础组件：[Rust](https://www.rust-lang.org/)、[windows-rs](https://github.com/microsoft/windows-rs)、[Tauri](https://github.com/tauri-apps/tauri)、[Vue 3](https://github.com/vuejs/core)、[Naive UI](https://github.com/tusen-ai/naive-ui)、[Apache ECharts](https://github.com/apache/echarts)、[rusqlite](https://github.com/rusqlite/rusqlite) 等。
+
+---
+
+## 开源协议
+
+本项目基于 **[MIT License](LICENSE)** 开源发布。你可以自由使用、修改、分发本项目代码与构建产物，仅需在分发副本中保留原作者版权声明与许可声明。第三方开源依赖库仍遵循其各自的开源协议。

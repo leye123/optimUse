@@ -7,6 +7,7 @@ mod commands;
 mod service_ctl;
 mod state;
 mod tray_icon;
+mod updater;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -378,6 +379,12 @@ pub fn run() {
             commands::update_app_config,
             commands::purge_old_data,
             commands::export_data_json,
+            commands::get_app_version,
+            commands::check_for_updates,
+            commands::download_update,
+            commands::install_downloaded_update,
+            commands::open_release_url,
+            commands::open_updates_folder,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|e| {

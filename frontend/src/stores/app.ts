@@ -1,7 +1,14 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { backend, isTauriRuntime } from '@/services/backend';
-import type { AppConfig, ServiceStatusInfo, SystemStaticInfo } from '@/types/api';
+import type {
+  AppConfig,
+  ServiceStatusInfo,
+  SystemStaticInfo,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
+  UpdateDownloadResult,
+} from '@/types/api';
 
 const defaultConfig = (): AppConfig => ({
   version: 1,
@@ -55,29 +62,130 @@ const defaultConfig = (): AppConfig => ({
     filter_mode: 'all',
     column_widths: {},
   },
+  updates: {
+    auto_check_on_startup: false,
+    include_prereleases: false,
+    github_repo: 'leye123/optimUse',
+  },
 });
 
 export const useAppStore = defineStore('app', () => {
   const config = ref<AppConfig>(defaultConfig());
   const serviceStatus = ref<ServiceStatusInfo | null>(null);
   const staticInfo = ref<SystemStaticInfo | null>(null);
+  const appVersion = ref('0.1.0');
   const initialized = ref(false);
+
+  // Online update state
+  const updateResult = ref<UpdateCheckResult | null>(null);
+  const updateError = ref<string | null>(null);
+  const checkingUpdate = ref(false);
+  const downloadingUpdate = ref(false);
+  const downloadProgress = ref<UpdateDownloadProgress | null>(null);
+  const downloadedUpdate = ref<UpdateDownloadResult | null>(null);
+  let progressListenerBound = false;
 
   async function init() {
     if (initialized.value || !isTauriRuntime()) return;
     try {
-      const [cfg, status, sysStatic] = await Promise.all([
+      const [cfg, status, sysStatic, ver] = await Promise.all([
         backend.getAppConfig(),
         backend.getServiceStatus(),
         backend.getSystemStaticInfo(),
+        backend.getAppVersion().catch(() => '0.1.0'),
       ]);
-      config.value = cfg;
+      config.value = {
+        ...defaultConfig(),
+        ...cfg,
+        updates: {
+          ...defaultConfig().updates,
+          ...(cfg.updates ?? {}),
+        },
+      };
       serviceStatus.value = status;
       staticInfo.value = sysStatic;
+      appVersion.value = ver;
       initialized.value = true;
+
+      if (!progressListenerBound) {
+        progressListenerBound = true;
+        void backend.onUpdateDownloadProgress((ev) => {
+          downloadProgress.value = ev;
+        });
+      }
+
+      if (config.value.updates.auto_check_on_startup) {
+        window.setTimeout(() => {
+          void checkForUpdates(undefined, undefined, true);
+        }, 2500);
+      }
     } catch (e) {
       console.error('App store initialization failed:', e);
     }
+  }
+
+  async function checkForUpdates(
+    githubRepo?: string,
+    includePrereleases?: boolean,
+    silent = false,
+  ): Promise<UpdateCheckResult | null> {
+    if (!isTauriRuntime() || checkingUpdate.value) return null;
+    checkingUpdate.value = true;
+    updateError.value = null;
+    try {
+      const res = await backend.checkForUpdates(
+        githubRepo ?? config.value.updates.github_repo,
+        includePrereleases ?? config.value.updates.include_prereleases,
+      );
+      updateResult.value = res;
+      // Clear stale download if remote release changed
+      if (
+        downloadedUpdate.value &&
+        res.installer_asset?.name !== downloadedUpdate.value.file_name
+      ) {
+        downloadedUpdate.value = null;
+        downloadProgress.value = null;
+      }
+      return res;
+    } catch (err) {
+      if (!silent) {
+        updateError.value = String(err);
+      }
+      return null;
+    } finally {
+      checkingUpdate.value = false;
+    }
+  }
+
+  async function downloadLatestUpdate(): Promise<UpdateDownloadResult | null> {
+    if (!isTauriRuntime() || downloadingUpdate.value) return null;
+    const asset = updateResult.value?.installer_asset;
+    if (!asset) return null;
+    downloadingUpdate.value = true;
+    updateError.value = null;
+    downloadProgress.value = {
+      asset_name: asset.name,
+      downloaded_bytes: 0,
+      total_bytes: asset.size_bytes || null,
+      percent: 0,
+      phase: 'downloading',
+    };
+    try {
+      const result = await backend.downloadUpdate(asset);
+      downloadedUpdate.value = result;
+      return result;
+    } catch (err) {
+      updateError.value = String(err);
+      downloadProgress.value = null;
+      return null;
+    } finally {
+      downloadingUpdate.value = false;
+    }
+  }
+
+  async function installDownloadedUpdate(): Promise<void> {
+    if (!isTauriRuntime() || !downloadedUpdate.value) return;
+    await backend.installDownloadedUpdate(downloadedUpdate.value.file_path);
   }
 
   async function refreshServiceStatus() {
@@ -123,12 +231,22 @@ export const useAppStore = defineStore('app', () => {
     config,
     serviceStatus,
     staticInfo,
+    appVersion,
     initialized,
+    updateResult,
+    updateError,
+    checkingUpdate,
+    downloadingUpdate,
+    downloadProgress,
+    downloadedUpdate,
     init,
     refreshServiceStatus,
     reconnectService,
     saveConfig,
     toggleTheme,
     toggleLanguage,
+    checkForUpdates,
+    downloadLatestUpdate,
+    installDownloadedUpdate,
   };
 });

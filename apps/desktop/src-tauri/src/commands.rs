@@ -11,10 +11,13 @@ use optimizer_core::{
     ServiceStatusInfo, SystemHistoryPoint, SystemMemoryInfo, SystemSnapshot, SystemStaticInfo,
     WatchdogAlertEvent, WatchdogRule, WorkingSetCleanResult,
 };
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::service_ctl::{execute_service_action, ServiceAccountChoice, ServiceControlAction};
 use crate::state::AppState;
+use crate::updater::{
+    self, UpdateAssetInfo, UpdateCheckResult, UpdateDownloadResult,
+};
 
 type CmdResult<T> = std::result::Result<T, String>;
 
@@ -368,4 +371,79 @@ pub async fn purge_old_data(state: State<'_, Arc<AppState>>) -> CmdResult<usize>
 #[tauri::command]
 pub async fn export_data_json(state: State<'_, Arc<AppState>>) -> CmdResult<String> {
     state.export_data_json().await.map_err(map_err)
+}
+
+#[tauri::command]
+pub fn get_app_version() -> String {
+    updater::current_app_version().to_string()
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    state: State<'_, Arc<AppState>>,
+    github_repo: Option<String>,
+    include_prereleases: Option<bool>,
+) -> CmdResult<UpdateCheckResult> {
+    let cfg = state.get_app_config().await.unwrap_or_default();
+    let repo = github_repo.unwrap_or(cfg.updates.github_repo);
+    let prerelease = include_prereleases.unwrap_or(cfg.updates.include_prereleases);
+    updater::check_for_updates(&repo, prerelease)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn download_update(
+    app_handle: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    asset: UpdateAssetInfo,
+) -> CmdResult<UpdateDownloadResult> {
+    let updates_dir = state.updates_dir();
+    updater::download_update_asset(&app_handle, &updates_dir, &asset)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn install_downloaded_update(
+    app_handle: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    installer_path: String,
+) -> CmdResult<()> {
+    let updates_dir = state.updates_dir();
+    tokio::task::spawn_blocking(move || {
+        updater::launch_downloaded_installer(&updates_dir, &installer_path)
+    })
+    .await
+    .map_err(|e| format!("Installer launch task failed: {e}"))?
+    .map_err(map_err)?;
+
+    // Exit the desktop GUI smoothly shortly after launching the installer so NSIS can replace
+    // SystemOptimizer.exe without hitting a running-binary lock.
+    let state_clone = Arc::clone(&state);
+    let app_clone = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        state_clone.on_app_exit();
+        app_clone.exit(0);
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_release_url(url: String) -> CmdResult<()> {
+    tokio::task::spawn_blocking(move || updater::open_github_release_url(&url))
+        .await
+        .map_err(|e| format!("Browser open task failed: {e}"))?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn open_updates_folder(state: State<'_, Arc<AppState>>) -> CmdResult<()> {
+    let updates_dir = state.updates_dir();
+    tokio::task::spawn_blocking(move || updater::open_updates_folder(&updates_dir))
+        .await
+        .map_err(|e| format!("Explorer open task failed: {e}"))?
+        .map_err(map_err)
 }

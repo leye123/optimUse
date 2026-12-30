@@ -62,6 +62,10 @@ pub enum OptimizerError {
     #[error("Windows service error: {0}")]
     ServiceError(String),
 
+    /// Online update check, download, or checksum verification error.
+    #[error("Update error: {0}")]
+    UpdateError(String),
+
     /// Standard I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -95,6 +99,7 @@ impl OptimizerError {
             Self::ProtocolVersionMismatch { .. } => "PROTOCOL_VERSION_MISMATCH",
             Self::Timeout(_) => "TIMEOUT",
             Self::ServiceError(_) => "SERVICE_ERROR",
+            Self::UpdateError(_) => "UPDATE_ERROR",
             Self::Io(_) => "IO_ERROR",
             Self::Serialization(_) => "SERIALIZATION_ERROR",
         }
@@ -111,6 +116,7 @@ impl OptimizerError {
                 | Self::ProtectedProcess { .. }
                 | Self::UnsupportedOperation { .. }
                 | Self::Timeout(_)
+                | Self::UpdateError(_)
         )
     }
 

@@ -226,6 +226,11 @@ impl AppState {
         self.service_connected.load(Ordering::Relaxed)
     }
 
+    /// Directory under `%LocalAppData%\RustSystemOptimizer\updates` storing verified installers.
+    pub fn updates_dir(&self) -> std::path::PathBuf {
+        self.local.paths.root_dir.join("updates")
+    }
+
     /// Reports the interactive desktop session's active foreground window PID to the Session 0
     /// background Windows Service so dynamic scheduling protects foreground games/apps accurately.
     pub async fn report_foreground_pid(&self, fg_pid: Option<u32>) {

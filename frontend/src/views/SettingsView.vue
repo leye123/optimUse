@@ -185,17 +185,227 @@
         </n-alert>
       </n-space>
     </n-card>
+
+    <!-- Online Updates & About -->
+    <n-card size="small" :title="t.settings.updatesTitle">
+      <n-space vertical size="medium">
+        <n-descriptions :column="3" bordered size="small">
+          <n-descriptions-item :label="t.settings.currentVersion">
+            <span class="tabular-nums">v{{ appStore.appVersion }}</span>
+          </n-descriptions-item>
+          <n-descriptions-item :label="t.settings.licenseLabel">
+            MIT License
+          </n-descriptions-item>
+          <n-descriptions-item :label="t.settings.projectRepo">
+            <n-button
+              text
+              type="primary"
+              size="small"
+              @click="openRepoPage"
+            >
+              https://github.com/{{ form.updates.github_repo }}
+            </n-button>
+          </n-descriptions-item>
+        </n-descriptions>
+
+        <n-form label-placement="left" label-width="250" size="small">
+          <n-form-item :label="t.settings.autoCheckUpdates">
+            <n-switch v-model:value="form.updates.auto_check_on_startup" />
+          </n-form-item>
+          <n-form-item :label="t.settings.includePrereleases">
+            <n-switch v-model:value="form.updates.include_prereleases" />
+          </n-form-item>
+          <n-form-item :label="t.settings.githubRepoInput">
+            <n-input
+              v-model:value="form.updates.github_repo"
+              style="max-width: 340px"
+              placeholder="leye123/optimUse"
+            />
+          </n-form-item>
+        </n-form>
+
+        <n-space wrap>
+          <n-button
+            type="primary"
+            size="small"
+            :loading="appStore.checkingUpdate"
+            @click="handleCheckUpdates"
+          >
+            {{ t.settings.btnCheckUpdates }}
+          </n-button>
+          <n-button size="small" @click="openReleasesPage">
+            {{ t.settings.btnOpenReleases }}
+          </n-button>
+          <n-button size="small" @click="handleOpenUpdatesFolder">
+            {{ t.settings.btnOpenUpdatesDir }}
+          </n-button>
+        </n-space>
+
+        <n-alert v-if="appStore.updateError" type="error" size="small">
+          {{ appStore.updateError }}
+        </n-alert>
+
+        <n-alert
+          v-else-if="appStore.updateResult?.status === 'up_to_date'"
+          type="success"
+          size="small"
+        >
+          {{
+            t.settings.updateUpToDate.replace(
+              '{version}',
+              appStore.updateResult.latest_version ?? appStore.appVersion,
+            )
+          }}
+        </n-alert>
+
+        <n-alert
+          v-else-if="appStore.updateResult?.status === 'no_release_published'"
+          type="info"
+          size="small"
+        >
+          <div>
+            {{ t.settings.updateNoRelease.replace('{version}', appStore.appVersion) }}
+          </div>
+          <div v-if="appStore.updateResult.has_prerelease_only" style="margin-top: 4px">
+            {{ t.settings.updateNoReleasePrereleaseHint }}
+          </div>
+        </n-alert>
+
+        <n-card
+          v-else-if="appStore.updateResult?.status === 'update_available'"
+          size="small"
+          embedded
+        >
+          <n-space vertical size="small">
+            <n-space align="center" justify="space-between" wrap>
+              <n-space align="center">
+                <strong style="font-size: 14px">
+                  {{
+                    t.settings.updateFoundTitle.replace(
+                      '{version}',
+                      appStore.updateResult.latest_version ?? '',
+                    )
+                  }}
+                </strong>
+                <n-tag v-if="appStore.updateResult.prerelease" size="tiny" type="warning">
+                  {{ t.settings.updatePrereleaseTag }}
+                </n-tag>
+              </n-space>
+              <span v-if="appStore.updateResult.published_at" style="font-size: 12px; opacity: 0.7">
+                {{ t.settings.updatePublishedAt }}:
+                {{ new Date(appStore.updateResult.published_at).toLocaleString() }}
+              </span>
+            </n-space>
+
+            <pre
+              v-if="appStore.updateResult.release_notes"
+              class="release-notes-box"
+            >{{ appStore.updateResult.release_notes }}</pre>
+
+            <template v-if="appStore.updateResult.installer_asset">
+              <n-space align="center" wrap>
+                <span>
+                  {{ t.settings.updateAssetLabel }}:
+                  <strong>{{ appStore.updateResult.installer_asset.name }}</strong>
+                  ({{ formatBytes(appStore.updateResult.installer_asset.size_bytes) }})
+                </span>
+                <n-tag
+                  size="tiny"
+                  :type="
+                    appStore.updateResult.installer_asset.checksum_download_url
+                      ? 'success'
+                      : 'warning'
+                  "
+                >
+                  {{
+                    appStore.updateResult.installer_asset.checksum_download_url
+                      ? t.settings.updateChecksumPresent
+                      : t.settings.updateChecksumMissing
+                  }}
+                </n-tag>
+              </n-space>
+
+              <div v-if="appStore.downloadingUpdate && appStore.downloadProgress">
+                <div style="font-size: 12px; margin-bottom: 4px" class="tabular-nums">
+                  {{ downloadPhaseLabel }}
+                  ({{ formatBytes(appStore.downloadProgress.downloaded_bytes) }}
+                  <template v-if="appStore.downloadProgress.total_bytes">
+                    / {{ formatBytes(appStore.downloadProgress.total_bytes) }}
+                  </template>
+                  )
+                </div>
+                <n-progress
+                  type="line"
+                  :percentage="Math.round(appStore.downloadProgress.percent ?? 0)"
+                  :processing="appStore.downloadingUpdate"
+                  indicator-placement="inside"
+                />
+              </div>
+
+              <n-alert
+                v-if="appStore.downloadedUpdate"
+                :type="appStore.downloadedUpdate.checksum_verified ? 'success' : 'warning'"
+                size="small"
+              >
+                <div>
+                  {{
+                    appStore.downloadedUpdate.checksum_verified
+                      ? t.settings.updateDownloadReadyVerified
+                      : t.settings.updateDownloadReadyUnverified
+                  }}
+                </div>
+                <div style="font-size: 11px; margin-top: 4px; word-break: break-all" class="tabular-nums">
+                  SHA-256: {{ appStore.downloadedUpdate.sha256 }}
+                </div>
+              </n-alert>
+
+              <n-space wrap>
+                <n-button
+                  v-if="!appStore.downloadedUpdate"
+                  type="primary"
+                  size="small"
+                  :loading="appStore.downloadingUpdate"
+                  @click="handleDownloadUpdate"
+                >
+                  {{ t.settings.btnDownloadUpdate }}
+                </n-button>
+                <n-button
+                  v-if="appStore.downloadedUpdate"
+                  type="success"
+                  size="small"
+                  @click="confirmInstallUpdate"
+                >
+                  {{ t.settings.btnInstallNow }}
+                </n-button>
+                <n-button size="small" @click="openReleasesPage">
+                  {{ t.settings.btnOpenReleases }}
+                </n-button>
+              </n-space>
+            </template>
+
+            <n-alert v-else type="warning" size="small">
+              {{ t.settings.updateNoAssetWarn }}
+            </n-alert>
+          </n-space>
+        </n-card>
+
+        <n-alert type="default" size="small">
+          {{ t.settings.updatePrivacyHint }}
+        </n-alert>
+      </n-space>
+    </n-card>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useDialog, useMessage } from 'naive-ui';
 import { backend } from '@/services/backend';
 import { useAppStore } from '@/stores/app';
 import { useI18n } from '@/i18n';
 import {
   clonePlain,
+  formatBytes,
   type AppConfig,
   type ServiceAccountChoice,
   type ServiceControlAction,
@@ -278,4 +488,87 @@ function confirmUninstallService() {
     onPositiveClick: () => runServiceAction('uninstall'),
   });
 }
+
+const downloadPhaseLabel = computed(() => {
+  const phase = appStore.downloadProgress?.phase;
+  if (phase === 'verifying') return t.value.settings.updatePhaseVerifying;
+  if (phase === 'completed') return t.value.settings.updatePhaseCompleted;
+  return t.value.settings.updatePhaseDownloading;
+});
+
+async function handleCheckUpdates() {
+  await appStore.checkForUpdates(
+    form.value.updates.github_repo,
+    form.value.updates.include_prereleases,
+    false,
+  );
+}
+
+async function handleDownloadUpdate() {
+  const res = await appStore.downloadLatestUpdate();
+  if (res) {
+    message.success(t.value.settings.updateDownloadOk);
+  }
+}
+
+function confirmInstallUpdate() {
+  dialog.warning({
+    title: t.value.settings.updateInstallConfirmTitle,
+    content: t.value.settings.updateInstallConfirmDesc,
+    positiveText: t.value.common.confirm,
+    negativeText: t.value.common.cancel,
+    onPositiveClick: async () => {
+      try {
+        message.info(t.value.settings.updateLaunchingMsg);
+        await appStore.installDownloadedUpdate();
+      } catch (err) {
+        message.error(String(err));
+      }
+    },
+  });
+}
+
+async function openRepoPage() {
+  try {
+    const repo = form.value.updates.github_repo.trim() || 'leye123/optimUse';
+    await backend.openReleaseUrl(`https://github.com/${repo}`);
+  } catch (err) {
+    message.error(String(err));
+  }
+}
+
+async function openReleasesPage() {
+  try {
+    const url =
+      appStore.updateResult?.release_url ||
+      `https://github.com/${form.value.updates.github_repo.trim() || 'leye123/optimUse'}/releases`;
+    await backend.openReleaseUrl(url);
+  } catch (err) {
+    message.error(String(err));
+  }
+}
+
+async function handleOpenUpdatesFolder() {
+  try {
+    await backend.openUpdatesFolder();
+  } catch (err) {
+    message.error(String(err));
+  }
+}
 </script>
+
+<style scoped>
+.release-notes-box {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.1);
+}
+</style>

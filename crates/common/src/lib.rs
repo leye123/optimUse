@@ -9,7 +9,8 @@ pub mod paths;
 pub mod protection;
 
 pub use config::{
-    AppConfig, AutoMemoryCleanSettings, DynamicSchedulerSettings, ProcessTablePreferences,
+    is_valid_github_repo, AppConfig, AutoMemoryCleanSettings, DynamicSchedulerSettings,
+    ProcessTablePreferences, UpdateSettings, DEFAULT_UPDATE_GITHUB_REPO,
 };
 pub use error::{OptimizerError, Result};
 pub use logging::{init_logging, LogGuard};

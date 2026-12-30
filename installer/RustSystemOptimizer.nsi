@@ -18,8 +18,11 @@ SetCompressor /SOLID lzma
 ; --- Product Metadata ---
 !define APP_NAME "Rust System Optimizer"
 !define APP_DISPLAY_ZH "Rust 系统优化工具"
-!define APP_VERSION "0.1.0"
-!define APP_PUBLISHER "Rust System Optimizer Contributors"
+!ifndef APP_VERSION
+  !define APP_VERSION "0.1.0"
+!endif
+!define APP_PUBLISHER "leye123 & Rust System Optimizer Contributors"
+!define APP_URL "https://github.com/leye123/optimUse"
 !define APP_EXE "SystemOptimizer.exe"
 !define SERVICE_EXE "SystemOptimizerService.exe"
 !define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustSystemOptimizer"
@@ -35,7 +38,7 @@ ShowInstDetails show
 ShowUninstDetails show
 
 ; --- Version Metadata on Setup.exe ---
-VIProductVersion "0.1.0.0"
+VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "FileDescription" "${APP_NAME} Windows x64 Setup"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
@@ -177,6 +180,7 @@ Section "$(STR_SEC_CORE)" SecCore
   File "..\target\release\${APP_EXE}"
   File "..\target\release\${SERVICE_EXE}"
   File "..\resources\icons\icon.ico"
+  File "..\LICENSE"
 
   SetOutPath "$INSTDIR\docs"
   File "..\README.md"
@@ -210,6 +214,7 @@ Section "$(STR_SEC_CORE)" SecCore
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "Publisher" "${APP_PUBLISHER}"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "URLInfoAbout" "${APP_URL}"
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE},0"
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -282,6 +287,7 @@ Section "Uninstall"
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${SERVICE_EXE}"
   Delete "$INSTDIR\icon.ico"
+  Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\docs"
   RMDir "$INSTDIR"

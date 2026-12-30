@@ -11,6 +11,15 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path $PSScriptRoot -Parent
 
+# Read workspace package version dynamically from Cargo.toml
+$cargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
+if ($cargoToml -match '(?ms)\[workspace\.package\].*?version\s*=\s*"([^"]+)"') {
+    $AppVersion = $Matches[1]
+} else {
+    $AppVersion = "0.1.0"
+}
+Write-Host "Packaging Rust System Optimizer v$AppVersion (Windows x64)..." -ForegroundColor Cyan
+
 if ($RebuildBinaries) {
     Write-Host "[1/3] Building Vue 3 frontend..." -ForegroundColor Cyan
     Push-Location (Join-Path $RepoRoot "frontend")
@@ -59,14 +68,15 @@ New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
 Write-Host "[3/3] Compiling NSIS x64 Setup installer via $makensis ..." -ForegroundColor Cyan
 $nsiPath = Join-Path $PSScriptRoot "RustSystemOptimizer.nsi"
-& $makensis /INPUTCHARSET UTF8 $nsiPath
+& $makensis /INPUTCHARSET UTF8 "/DAPP_VERSION=$AppVersion" $nsiPath
 if ($LASTEXITCODE -ne 0) {
     throw "makensis failed with exit code $LASTEXITCODE"
 }
 
-$setupExe = Join-Path $outDir "RustSystemOptimizer-0.1.0-x64-Setup.exe"
+$setupName = "RustSystemOptimizer-$AppVersion-x64-Setup.exe"
+$setupExe = Join-Path $outDir $setupName
 $hash = (Get-FileHash -Path $setupExe -Algorithm SHA256).Hash
-Set-Content -Path "$setupExe.sha256" -Value "$hash  RustSystemOptimizer-0.1.0-x64-Setup.exe" -Encoding ASCII
+Set-Content -Path "$setupExe.sha256" -Value "$hash  $setupName" -Encoding ASCII
 
 $item = Get-Item $setupExe
 Write-Host "`nInstaller created successfully!" -ForegroundColor Green

@@ -355,6 +355,55 @@ export interface AppConfig {
   dynamic_scheduler: DynamicSchedulerSettings;
   auto_memory_clean: AutoMemoryCleanSettings;
   process_table: ProcessTablePreferences;
+  updates: UpdateSettings;
+}
+
+export interface UpdateSettings {
+  auto_check_on_startup: boolean;
+  include_prereleases: boolean;
+  github_repo: string;
+}
+
+export type UpdateCheckStatus = 'update_available' | 'up_to_date' | 'no_release_published';
+
+export interface UpdateAssetInfo {
+  name: string;
+  download_url: string;
+  size_bytes: number;
+  checksum_asset_name: string | null;
+  checksum_download_url: string | null;
+}
+
+export interface UpdateCheckResult {
+  status: UpdateCheckStatus;
+  current_version: string;
+  latest_version: string | null;
+  release_name: string | null;
+  release_tag: string | null;
+  release_notes: string | null;
+  release_url: string;
+  published_at: string | null;
+  prerelease: boolean;
+  has_prerelease_only: boolean;
+  installer_asset: UpdateAssetInfo | null;
+  checked_at_ms: number;
+}
+
+export interface UpdateDownloadProgress {
+  asset_name: string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
+  phase: 'downloading' | 'verifying' | 'completed' | string;
+}
+
+export interface UpdateDownloadResult {
+  file_path: string;
+  file_name: string;
+  bytes_downloaded: number;
+  sha256: string;
+  expected_sha256: string | null;
+  checksum_verified: boolean;
 }
 
 export interface PerformanceProfile {

@@ -23,6 +23,10 @@ import type {
   SystemMemoryInfo,
   SystemSnapshot,
   SystemStaticInfo,
+  UpdateAssetInfo,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
+  UpdateDownloadResult,
   WatchdogAlertEvent,
   WatchdogRule,
   WorkingSetCleanResult,
@@ -105,6 +109,16 @@ export const backend = {
   purgeOldData: () => invoke<number>('purge_old_data'),
   exportDataJson: () => invoke<string>('export_data_json'),
 
+  getAppVersion: () => invoke<string>('get_app_version'),
+  checkForUpdates: (githubRepo?: string, includePrereleases?: boolean) =>
+    invoke<UpdateCheckResult>('check_for_updates', { githubRepo, includePrereleases }),
+  downloadUpdate: (asset: UpdateAssetInfo) =>
+    invoke<UpdateDownloadResult>('download_update', { asset }),
+  installDownloadedUpdate: (installerPath: string) =>
+    invoke<void>('install_downloaded_update', { installerPath }),
+  openReleaseUrl: (url: string) => invoke<void>('open_release_url', { url }),
+  openUpdatesFolder: () => invoke<void>('open_updates_folder'),
+
   onSystemSnapshot: (cb: (snap: SystemSnapshot) => void): Promise<UnlistenFn> =>
     listen<SystemSnapshot>('system-snapshot', (ev) => cb(ev.payload)),
   onProcessDelta: (cb: (delta: ProcessDeltaUpdate) => void): Promise<UnlistenFn> =>
@@ -120,4 +134,6 @@ export const backend = {
     listen<AppConfig>('app-config-updated', (ev) => cb(ev.payload)),
   onPerformanceModeChanged: (cb: (modeId: string) => void): Promise<UnlistenFn> =>
     listen<string>('performance-mode-changed', (ev) => cb(ev.payload)),
+  onUpdateDownloadProgress: (cb: (ev: UpdateDownloadProgress) => void): Promise<UnlistenFn> =>
+    listen<UpdateDownloadProgress>('update-download-progress', (ev) => cb(ev.payload)),
 };

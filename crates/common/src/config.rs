@@ -10,6 +10,48 @@ use crate::error::{OptimizerError, Result};
 /// Current configuration file schema version.
 pub const CURRENT_CONFIG_VERSION: u32 = 1;
 
+/// Default GitHub repository (`owner/repo`) queried for opt-in online release checks.
+pub const DEFAULT_UPDATE_GITHUB_REPO: &str = "leye123/optimUse";
+
+/// Configuration for opt-in online update checking via GitHub Releases.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdateSettings {
+    /// Automatically check GitHub Releases shortly after GUI startup.
+    /// Defaults to `false` to strictly honor the default-offline privacy guarantee.
+    pub auto_check_on_startup: bool,
+    /// Include GitHub pre-release versions (e.g. `v0.2.0-rc.1`) when checking updates.
+    pub include_prereleases: bool,
+    /// Target GitHub repository in `owner/repo` format.
+    pub github_repo: String,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto_check_on_startup: false,
+            include_prereleases: false,
+            github_repo: DEFAULT_UPDATE_GITHUB_REPO.to_string(),
+        }
+    }
+}
+
+/// Validates that a GitHub repository string is strictly `owner/repo` with safe characters.
+pub fn is_valid_github_repo(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && !s.contains("..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    };
+    valid_seg(owner) && valid_seg(name)
+}
+
 /// Configuration for the ProBalance-inspired dynamic CPU scheduler.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -155,6 +197,7 @@ pub struct AppConfig {
     pub dynamic_scheduler: DynamicSchedulerSettings,
     pub auto_memory_clean: AutoMemoryCleanSettings,
     pub process_table: ProcessTablePreferences,
+    pub updates: UpdateSettings,
 }
 
 impl Default for AppConfig {
@@ -175,6 +218,7 @@ impl Default for AppConfig {
             dynamic_scheduler: DynamicSchedulerSettings::default(),
             auto_memory_clean: AutoMemoryCleanSettings::default(),
             process_table: ProcessTablePreferences::default(),
+            updates: UpdateSettings::default(),
         }
     }
 }
@@ -227,6 +271,14 @@ impl AppConfig {
             self.auto_memory_clean.interval_secs.clamp(30, 86_400);
         self.auto_memory_clean.cooldown_secs =
             self.auto_memory_clean.cooldown_secs.clamp(30, 86_400);
+
+        // Online update settings sanitization
+        let trimmed_repo = self.updates.github_repo.trim().to_string();
+        if is_valid_github_repo(&trimmed_repo) {
+            self.updates.github_repo = trimmed_repo;
+        } else {
+            self.updates.github_repo = DEFAULT_UPDATE_GITHUB_REPO.to_string();
+        }
     }
 
     /// Loads configuration from disk. Returns defaults if the file does not exist yet.
@@ -279,6 +331,20 @@ mod tests {
         assert_eq!(loaded.language, "zh-CN");
         assert!(!loaded.auto_memory_clean.enabled);
         assert!(loaded.dynamic_scheduler.dry_run);
+        assert!(!loaded.updates.auto_check_on_startup);
+        assert_eq!(loaded.updates.github_repo, DEFAULT_UPDATE_GITHUB_REPO);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn update_repo_sanitization() {
+        let mut cfg = AppConfig::default();
+        cfg.updates.github_repo = "https://evil.example/foo/bar".to_string();
+        cfg.normalize();
+        assert_eq!(cfg.updates.github_repo, DEFAULT_UPDATE_GITHUB_REPO);
+
+        cfg.updates.github_repo = "  leye123/optimUse  ".to_string();
+        cfg.normalize();
+        assert_eq!(cfg.updates.github_repo, "leye123/optimUse");
     }
 }

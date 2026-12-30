@@ -75,3 +75,11 @@ windows = { version = "0.62", features = [
 tauri = { version = "2.12", features = ["tray-icon"] }
 tauri-build = "2.7"
 tauri-plugin-single-instance = "2.5"
+
+# Online updater (desktop GUI only — never linked into privileged Windows Service)
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "system-proxy"] }
+futures-util = "0.3"
+semver = "1.0"
+sha2 = "0.11"
+hex = "0.4"
+url = "2.5"

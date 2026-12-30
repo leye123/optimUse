@@ -14,7 +14,7 @@
         <div class="brand-logo">R</div>
         <div v-if="!collapsed" class="brand-text">
           <div class="brand-title">{{ t.brandTitle }}</div>
-          <div class="brand-sub">v0.1.0 · Win64</div>
+          <div class="brand-sub">v{{ appStore.appVersion }} · Win64</div>
         </div>
       </div>
 
@@ -76,6 +76,17 @@
                 : t.status.schedulerActive
             }}
           </n-tag>
+
+          <n-button
+            v-if="appStore.updateResult?.status === 'update_available'"
+            size="tiny"
+            type="success"
+            secondary
+            round
+            @click="handleNav('settings')"
+          >
+            {{ t.status.updateAvailable }} v{{ appStore.updateResult.latest_version }}
+          </n-button>
 
           <n-button
             v-if="!appStore.serviceStatus?.connected_to_service"

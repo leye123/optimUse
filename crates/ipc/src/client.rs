@@ -63,7 +63,7 @@ impl IpcClient {
     pub async fn send_command(&self, command: IpcCommand, payload: Value) -> Result<Value> {
         let request = IpcRequest::new(command, payload);
         match self.send_once(&request).await {
-            Ok(resp) => Self::unwrap_response(resp, &request.request_id),
+            Ok(resp) => Self::unwrap_response(resp, &request.request_id, command),
             Err(attempt_err) => {
                 let can_retry = match &attempt_err {
                     SendAttemptError::StaleBeforeSend(_) => true,
@@ -86,7 +86,7 @@ impl IpcClient {
                     .send_once(&request)
                     .await
                     .map_err(SendAttemptError::into_inner)?;
-                Self::unwrap_response(resp, &request.request_id)
+                Self::unwrap_response(resp, &request.request_id, command)
             }
         }
     }
@@ -209,11 +209,23 @@ impl IpcClient {
         }
     }
 
-    fn unwrap_response(resp: IpcResponse, expected_request_id: &str) -> Result<Value> {
+    fn unwrap_response(
+        resp: IpcResponse,
+        expected_request_id: &str,
+        command: IpcCommand,
+    ) -> Result<Value> {
         if resp.version != IPC_PROTOCOL_VERSION {
             return Err(OptimizerError::ProtocolVersionMismatch {
                 expected: IPC_PROTOCOL_VERSION,
                 actual: resp.version,
+            });
+        }
+        // Older v0.2.x services respond with request_id="malformed" when receiving an unknown newer
+        // IpcCommand variant; surface a clear version-mismatch error instead of a raw ID mismatch.
+        if !resp.success && resp.request_id == "malformed" {
+            return Err(OptimizerError::UnsupportedOperation {
+                api: format!("ipc:{command:?}"),
+                reason: "The running background Windows Service is an older version that does not support this command. Please upgrade or reinstall the background service to match the desktop GUI version.".to_string(),
             });
         }
         if resp.request_id != expected_request_id {
@@ -358,5 +370,17 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = srv_task.await;
+    }
+
+    #[test]
+    fn translates_legacy_malformed_response_into_friendly_version_mismatch() {
+        let resp = IpcResponse::err(
+            "malformed".to_string(),
+            &OptimizerError::IpcError("unknown variant `clear_operation_logs`".into()),
+        );
+        let err = IpcClient::unwrap_response(resp, "req-123", IpcCommand::ClearOperationLogs)
+            .expect_err("should map legacy malformed response to UnsupportedOperation");
+        assert!(matches!(err, OptimizerError::UnsupportedOperation { .. }));
+        assert!(err.to_string().contains("older version"));
     }
 }

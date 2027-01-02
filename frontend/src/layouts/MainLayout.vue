@@ -143,6 +143,22 @@
         :native-scrollbar="false"
         style="height: calc(100vh - 48px)"
       >
+        <div v-if="serviceVersionMismatch" style="padding: 10px 16px 0 16px">
+          <n-alert type="warning" size="small" :title="t.status.versionMismatchTitle">
+            <n-space align="center" justify="space-between" wrap>
+              <span>
+                {{
+                  t.status.versionMismatchDesc
+                    .replace('{service}', appStore.serviceStatus?.service_version ?? '?')
+                    .replace('{app}', appStore.appVersion)
+                }}
+              </span>
+              <n-button size="tiny" type="warning" secondary @click="handleNav('settings')">
+                {{ t.status.openSettings }}
+              </n-button>
+            </n-space>
+          </n-alert>
+        </div>
         <router-view />
       </n-layout-content>
     </n-layout>
@@ -178,6 +194,14 @@ const notification = useNotification();
 const appStore = useAppStore();
 const monitorStore = useMonitorStore();
 const { t } = useI18n();
+
+const serviceVersionMismatch = computed(() => {
+  const st = appStore.serviceStatus;
+  if (!st?.connected_to_service || !st.service_version || !appStore.appVersion) {
+    return false;
+  }
+  return st.service_version !== appStore.appVersion;
+});
 
 let trayUnlisteners: UnlistenFn[] = [];
 

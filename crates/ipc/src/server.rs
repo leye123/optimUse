@@ -251,8 +251,28 @@ async fn handle_client_connection<H: IpcHandler>(
                 Err(e) => IpcResponse::err(req.request_id, &e),
             },
             Err(e) => {
-                let err = OptimizerError::Serialization(e);
-                IpcResponse::err("malformed".to_string(), &err)
+                // Preserve the caller's request_id when possible so newer GUIs sending commands
+                // unknown to this service receive a clear UnsupportedOperation error rather than
+                // a cryptic "Mismatched IPC request_id: got malformed".
+                if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&payload)
+                    && let Some(req_id) = raw.get("request_id").and_then(|v| v.as_str())
+                {
+                    let cmd = raw
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<unknown>");
+                    let err = OptimizerError::UnsupportedOperation {
+                        api: format!("ipc:{cmd}"),
+                        reason: format!(
+                            "Background service v{} does not support command '{cmd}' ({e}). Please upgrade the background service to match the desktop GUI version.",
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                    };
+                    IpcResponse::err(req_id.to_string(), &err)
+                } else {
+                    let err = OptimizerError::Serialization(e);
+                    IpcResponse::err("malformed".to_string(), &err)
+                }
             }
         };
 

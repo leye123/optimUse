@@ -27,6 +27,10 @@ export const messages = {
       updateAvailable: '发现新版本',
       relaunchAdmin: '以管理员重启',
       monitorDegraded: '监控数据异常（调度已暂停）',
+      versionMismatchTitle: '后台服务版本与桌面端不一致',
+      versionMismatchDesc:
+        '当前后台服务为 v{service}，桌面客户端为 v{app}，部分新功能（如清空日志、EcoQoS 等）可能不可用。请前往「系统设置」重新安装/重启服务，或运行新版安装包原地升级。',
+      openSettings: '前往系统设置',
       active: '已启用',
       inactive: '未启用',
       on: '开',
@@ -503,6 +507,10 @@ export const messages = {
       updateAvailable: 'Update Available',
       relaunchAdmin: 'Relaunch as Admin',
       monitorDegraded: 'Monitor Degraded (Scheduler Paused)',
+      versionMismatchTitle: 'Service & GUI Version Mismatch',
+      versionMismatchDesc:
+        'Background service is v{service} while desktop GUI is v{app}. Newer features may be unavailable until you upgrade via the installer or reinstall the service in Settings.',
+      openSettings: 'Open Settings',
       active: 'Enabled',
       inactive: 'Disabled',
       on: 'ON',

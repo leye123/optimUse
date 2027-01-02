@@ -167,6 +167,7 @@ mod tests {
             thread_count: 4,
             handle_count: 100,
             priority: Some(PriorityClass::Normal),
+            efficiency_mode: Some(false),
             cpu_sets: vec![],
             affinity_mask: None,
             username: None,

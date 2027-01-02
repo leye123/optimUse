@@ -68,6 +68,8 @@ pub fn query_system_memory() -> Result<SystemMemoryInfo> {
         (4096, pagefile_used, pagefile_total, pagefile_used, 0, 0, 0, 0)
     };
 
+    let pdh = crate::memory::pdh_memory::query_pdh_memory_lists();
+
     Ok(SystemMemoryInfo {
         total_physical_bytes: total_phys,
         used_physical_bytes: used_phys,
@@ -84,8 +86,12 @@ pub fn query_system_memory() -> Result<SystemMemoryInfo> {
         kernel_paged_bytes: kernel_paged,
         kernel_nonpaged_bytes: kernel_nonpaged,
         page_size_bytes: page_size,
-        // Not exposed by documented GlobalMemoryStatusEx / GetPerformanceInfo; keep None cleanly.
-        standby_bytes: None,
+        standby_bytes: pdh.map(|p| p.standby_total_bytes),
+        standby_core_bytes: pdh.map(|p| p.standby_core_bytes),
+        standby_normal_bytes: pdh.map(|p| p.standby_normal_bytes),
+        standby_reserve_bytes: pdh.map(|p| p.standby_reserve_bytes),
+        modified_page_list_bytes: pdh.map(|p| p.modified_page_list_bytes),
+        free_and_zero_bytes: pdh.map(|p| p.free_and_zero_bytes),
         timestamp_ms: chrono::Utc::now().timestamp_millis(),
     })
 }

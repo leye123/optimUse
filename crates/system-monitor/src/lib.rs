@@ -40,6 +40,7 @@ impl Default for MonitorAutomationFlags {
 struct MonitorInner {
     sys: System,
     disks: Disks,
+    last_disk_refresh_at: Instant,
     static_info: SystemStaticInfo,
     history: VecDeque<SystemHistoryPoint>,
     last_snapshot: Option<SystemSnapshot>,
@@ -71,6 +72,7 @@ impl<S: SystemPlatform, M: MemoryPlatform> SystemMonitor<S, M> {
             inner: Mutex::new(MonitorInner {
                 sys,
                 disks,
+                last_disk_refresh_at: Instant::now(),
                 static_info,
                 history: VecDeque::with_capacity(MAX_IN_MEMORY_HISTORY),
                 last_snapshot: None,
@@ -103,7 +105,12 @@ impl<S: SystemPlatform, M: MemoryPlatform> SystemMonitor<S, M> {
 
         let mut guard = self.inner.lock();
         guard.sys.refresh_cpu_all();
+        let disk_now = Instant::now();
+        let disk_dt_secs = disk_now
+            .saturating_duration_since(guard.last_disk_refresh_at)
+            .as_secs_f64();
         guard.disks.refresh(true);
+        guard.last_disk_refresh_at = disk_now;
 
         let total_cpu_usage_pct = guard.sys.global_cpu_usage().clamp(0.0, 100.0);
         let cpu_sets = &guard.static_info.cpu_sets;
@@ -149,6 +156,8 @@ impl<S: SystemPlatform, M: MemoryPlatform> SystemMonitor<S, M> {
                 0.0
             };
             let io = d.usage();
+            let read_bps = compute_bytes_per_sec(io.read_bytes, disk_dt_secs);
+            let write_bps = compute_bytes_per_sec(io.written_bytes, disk_dt_secs);
 
             disks.push(DiskInfo {
                 name: d.name().to_string_lossy().into_owned(),
@@ -158,8 +167,8 @@ impl<S: SystemPlatform, M: MemoryPlatform> SystemMonitor<S, M> {
                 used_bytes: used,
                 available_bytes: avail,
                 usage_pct,
-                read_bytes_per_sec: Some(io.read_bytes),
-                written_bytes_per_sec: Some(io.written_bytes),
+                read_bytes_per_sec: read_bps,
+                written_bytes_per_sec: write_bps,
             });
         }
 
@@ -275,6 +284,19 @@ impl<S: SystemPlatform, M: MemoryPlatform> SystemMonitor<S, M> {
     }
 }
 
+/// Converts cumulative bytes read/written since the previous disk refresh into bytes/sec
+/// using the actual monotonic elapsed interval `dt_secs`.
+pub fn compute_bytes_per_sec(delta_bytes: u64, dt_secs: f64) -> Option<u64> {
+    if !dt_secs.is_finite() || dt_secs < 0.05 {
+        return Some(0);
+    }
+    let bps = (delta_bytes as f64) / dt_secs;
+    if !bps.is_finite() || bps < 0.0 {
+        return Some(0);
+    }
+    Some(bps.round().min(u64::MAX as f64) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,6 +353,11 @@ mod tests {
                 kernel_nonpaged_bytes: 128 * 1024 * 1024,
                 page_size_bytes: 4096,
                 standby_bytes: None,
+                standby_core_bytes: None,
+                standby_normal_bytes: None,
+                standby_reserve_bytes: None,
+                modified_page_list_bytes: None,
+                free_and_zero_bytes: None,
                 timestamp_ms: 1_700_000_000_000,
             })
         }
@@ -373,5 +400,16 @@ mod tests {
             monitor.cpu_metric_status(Duration::from_secs(5)),
             MetricStatus::Error(_)
         ));
+    }
+
+    #[test]
+    fn disk_io_rate_scales_by_actual_monotonic_interval() {
+        // 1 MiB over 250ms => 4 MiB/s
+        assert_eq!(compute_bytes_per_sec(1_000_000, 0.25), Some(4_000_000));
+        // 5 MiB over 5s => 1 MiB/s
+        assert_eq!(compute_bytes_per_sec(5_000_000, 5.0), Some(1_000_000));
+        // Degenerate near-zero dt does not divide by zero or overflow
+        assert_eq!(compute_bytes_per_sec(1_000_000, 0.0), Some(0));
+        assert_eq!(compute_bytes_per_sec(1_000_000, 0.01), Some(0));
     }
 }

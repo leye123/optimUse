@@ -29,11 +29,15 @@ export interface CpuSetInfo {
   allocated: boolean;
 }
 
+export type CpuAffinityMode = 'unrestricted' | 'cpu_sets' | 'legacy_affinity_fallback';
+
 export interface CpuAffinityInfo {
   cpu_set_ids: number[];
   legacy_mask: number | null;
   system_mask: number | null;
   uses_cpu_sets: boolean;
+  mode?: CpuAffinityMode;
+  fallback_reason?: string | null;
 }
 
 export type OperationStatus =
@@ -66,6 +70,7 @@ export interface ProcessInfo {
   thread_count: number;
   handle_count: number;
   priority: PriorityClass | null;
+  efficiency_mode?: boolean | null;
   cpu_sets: number[];
   affinity_mask: number | null;
   username: string | null;
@@ -120,7 +125,48 @@ export interface SystemMemoryInfo {
   kernel_nonpaged_bytes: number;
   page_size_bytes: number;
   standby_bytes: number | null;
+  standby_core_bytes?: number | null;
+  standby_normal_bytes?: number | null;
+  standby_reserve_bytes?: number | null;
+  modified_page_list_bytes?: number | null;
+  free_and_zero_bytes?: number | null;
   timestamp_ms: number;
+}
+
+export type CleanEffectivenessVerdict =
+  | 'pending'
+  | 'effective'
+  | 'partial_rebound'
+  | 'high_rebound'
+  | 'process_exited';
+
+export interface MemoryCleanEffectiveness {
+  id: string;
+  pid: number;
+  process_name: string;
+  automatic: boolean;
+  cleaned_at_ms: number;
+  before_ws_bytes: number;
+  after_ws_bytes: number;
+  immediate_reclaimed_bytes: number;
+  followup_ws_bytes: number | null;
+  rebound_bytes: number | null;
+  rebound_pct: number | null;
+  net_retained_bytes: number | null;
+  evaluated_at_ms: number | null;
+  verdict: CleanEffectivenessVerdict;
+}
+
+export interface BundleImportSummary {
+  imported_rules: number;
+  imported_watchdogs: number;
+  imported_profiles: number;
+  skipped_count: number;
+  warnings: string[];
+}
+
+export interface ProcessTreeNode extends ProcessInfo {
+  children?: ProcessTreeNode[];
 }
 
 export interface WorkingSetCleanResult {
@@ -306,6 +352,7 @@ export interface ProcessRule {
   matching_mode: MatchingMode;
   priority: PriorityClass | null;
   cpu_sets: number[] | null;
+  efficiency_mode?: boolean | null;
   memory_cleaning_enabled: boolean;
   power_plan_guid: string | null;
   restore_on_exit: boolean;
@@ -421,6 +468,8 @@ export interface UpdateDownloadProgress {
   phase: 'downloading' | 'verifying' | 'completed' | string;
 }
 
+export type AuthenticodeStatus = 'verified' | 'unsigned' | 'invalid';
+
 export interface UpdateDownloadResult {
   file_path: string;
   file_name: string;
@@ -428,6 +477,8 @@ export interface UpdateDownloadResult {
   sha256: string;
   expected_sha256: string | null;
   checksum_verified: boolean;
+  authenticode_status?: AuthenticodeStatus;
+  authenticode_detail?: string | null;
   detected_install_dir?: string | null;
 }
 
@@ -592,4 +643,51 @@ export function formatPriority(
     default:
       return '-';
   }
+}
+
+/**
+ * Builds a cycle-safe parent-child process tree from a flat `ProcessInfo[]` list
+ * using `parent_pid -> pid` links for Naive UI tree-table rendering.
+ */
+export function buildProcessTree(processes: ProcessInfo[]): ProcessTreeNode[] {
+  const byPid = new Map<number, ProcessTreeNode>();
+  const nodes: ProcessTreeNode[] = processes.map((p) => {
+    const node: ProcessTreeNode = { ...p };
+    byPid.set(p.pid, node);
+    return node;
+  });
+
+  const roots: ProcessTreeNode[] = [];
+  for (const node of nodes) {
+    const parent =
+      node.parent_pid !== node.pid && node.parent_pid !== 0
+        ? byPid.get(node.parent_pid)
+        : undefined;
+
+    if (!parent || wouldCreateCycle(node, parent, byPid)) {
+      roots.push(node);
+    } else {
+      if (!parent.children) parent.children = [];
+      parent.children.push(node);
+    }
+  }
+  return roots;
+}
+
+function wouldCreateCycle(
+  candidate: ProcessTreeNode,
+  proposedParent: ProcessTreeNode,
+  byPid: Map<number, ProcessTreeNode>,
+): boolean {
+  let curr: ProcessTreeNode | undefined = proposedParent;
+  const visited = new Set<number>([candidate.pid]);
+  let depth = 0;
+  while (curr && depth < 128) {
+    if (visited.has(curr.pid)) return true;
+    visited.add(curr.pid);
+    if (curr.parent_pid === curr.pid || curr.parent_pid === 0) break;
+    curr = byPid.get(curr.parent_pid);
+    depth += 1;
+  }
+  return false;
 }

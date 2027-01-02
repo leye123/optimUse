@@ -27,6 +27,22 @@ pub trait ProcessPlatform: Send + Sync {
     /// and verifies by reading back OS state.
     fn set_cpu_sets(&self, identity: ProcessIdentity, cpu_set_ids: &[u32]) -> Result<CpuAffinityInfo>;
 
+    /// Reads whether Windows EcoQoS Efficiency Mode (`ProcessPowerThrottling`) is enabled.
+    fn get_efficiency_mode(&self, _identity: ProcessIdentity) -> Result<bool> {
+        Err(optimizer_common::OptimizerError::UnsupportedOperation {
+            api: "GetProcessInformation(ProcessPowerThrottling)".to_string(),
+            reason: "Efficiency mode query not implemented by this platform backend".to_string(),
+        })
+    }
+
+    /// Enables or disables Windows EcoQoS Efficiency Mode and reads back OS state to verify.
+    fn set_efficiency_mode(&self, _identity: ProcessIdentity, _enabled: bool) -> Result<bool> {
+        Err(optimizer_common::OptimizerError::UnsupportedOperation {
+            api: "SetProcessInformation(ProcessPowerThrottling)".to_string(),
+            reason: "Efficiency mode control not implemented by this platform backend".to_string(),
+        })
+    }
+
     /// Terminates a non-critical process cleanly via `TerminateProcess`.
     fn terminate_process(&self, identity: ProcessIdentity) -> Result<()>;
 

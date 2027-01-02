@@ -38,6 +38,11 @@ pub struct ClientIdentity {
     pub exe_path: Option<String>,
 }
 
+fn paths_equal_windows(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
 /// Checks whether a connected IPC client executable matches the trusted sibling desktop binary
 /// (`SystemOptimizer.exe`) co-located with the service or installed under Program Files.
 pub fn is_trusted_desktop_client(client: &ClientIdentity, service_exe_dir: Option<&Path>) -> bool {
@@ -60,9 +65,10 @@ pub fn is_trusted_desktop_client(client: &ClientIdentity, service_exe_dir: Optio
     if let Some(dir) = service_exe_dir {
         let expected = dir.join("SystemOptimizer.exe");
         if let Ok(canon_expected) = std::fs::canonicalize(expected)
-            && canon_client == canon_expected {
-                return true;
-            }
+            && paths_equal_windows(&canon_client, &canon_expected)
+        {
+            return true;
+        }
     }
 
     // 2. Installed Program Files location
@@ -71,9 +77,10 @@ pub fn is_trusted_desktop_client(client: &ClientIdentity, service_exe_dir: Optio
             .join("RustSystemOptimizer")
             .join("SystemOptimizer.exe");
         if let Ok(canon_installed) = std::fs::canonicalize(installed)
-            && canon_client == canon_installed {
-                return true;
-            }
+            && paths_equal_windows(&canon_client, &canon_installed)
+        {
+            return true;
+        }
     }
 
     false

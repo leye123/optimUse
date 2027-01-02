@@ -9,8 +9,9 @@ use optimizer_common::{
     MonotonicClock, OptimizerError, ProcessActionKind, Result,
 };
 use optimizer_core::{
-    CpuAffinityInfo, OperationLogEntry, PriorityClass, ProcessDeltaUpdate, ProcessDetail,
-    ProcessIdentity, ProcessInfo, ProcessPlatform, ProcessStatus, SavedProcessState,
+    cpu_sets_equal, CpuAffinityInfo, CpuAffinityMode, OperationLogEntry, PriorityClass,
+    ProcessDeltaUpdate, ProcessDetail, ProcessIdentity, ProcessInfo, ProcessPlatform,
+    ProcessStatus, SavedProcessState,
 };
 use parking_lot::RwLock;
 
@@ -104,6 +105,7 @@ impl<P: ProcessPlatform> ProcessManager<P> {
                 thread_count: raw.thread_count,
                 handle_count: raw.handle_count,
                 priority: raw.priority,
+                efficiency_mode: raw.efficiency_mode,
                 cpu_sets: raw.cpu_sets,
                 affinity_mask: raw.affinity_mask,
                 username: raw.username,
@@ -266,6 +268,8 @@ impl<P: ProcessPlatform> ProcessManager<P> {
                             applied_priority: Some(verified),
                             original_cpu_sets: None,
                             applied_cpu_sets: None,
+                            original_efficiency_mode: None,
+                            applied_efficiency_mode: None,
                             source: source.to_string(),
                             saved_at_ms: chrono::Utc::now().timestamp_millis(),
                         });
@@ -319,7 +323,15 @@ impl<P: ProcessPlatform> ProcessManager<P> {
 
         match self.platform.set_cpu_sets(proc_info.identity, cpu_set_ids) {
             Ok(verified) => {
-                log.after_value = Some(format!("{:?}", verified.cpu_set_ids));
+                log.after_value = Some(if verified.mode == CpuAffinityMode::LegacyAffinityFallback {
+                    let mask_str = verified
+                        .legacy_mask
+                        .map(|m| format!("0x{m:X}"))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    format!("legacy_affinity_fallback (mask={mask_str})")
+                } else {
+                    format!("{:?}", verified.cpu_set_ids)
+                });
                 log.success = true;
 
                 let saved_snapshot = {
@@ -338,6 +350,8 @@ impl<P: ProcessPlatform> ProcessManager<P> {
                             applied_priority: None,
                             original_cpu_sets: Some(before.clone()),
                             applied_cpu_sets: Some(verified.cpu_set_ids.clone()),
+                            original_efficiency_mode: None,
+                            applied_efficiency_mode: None,
                             source: source.to_string(),
                             saved_at_ms: chrono::Utc::now().timestamp_millis(),
                         });
@@ -345,6 +359,80 @@ impl<P: ProcessPlatform> ProcessManager<P> {
                         entry.original_cpu_sets = Some(before);
                     }
                     entry.applied_cpu_sets = Some(verified.cpu_set_ids.clone());
+                    Some(entry.clone())
+                };
+
+                Ok((verified, log, saved_snapshot))
+            }
+            Err(err) => {
+                log.success = false;
+                log.error_message = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Enables or disables Windows 10/11 EcoQoS Efficiency Mode (`ProcessPowerThrottling`)
+    /// with safety validation, OS read-back verification, and rollback snapshot recording.
+    pub fn set_efficiency_mode(
+        &self,
+        pid: u32,
+        enabled: bool,
+        source: &str,
+        actor: &str,
+    ) -> Result<(bool, OperationLogEntry, Option<SavedProcessState>)> {
+        let proc_info = self
+            .find_by_pid(pid)
+            .ok_or(OptimizerError::ProcessNotFound { pid })?;
+
+        validate_process_action(
+            proc_info.pid,
+            &proc_info.name,
+            proc_info.is_critical,
+            proc_info.pid == self.self_pid,
+            ProcessActionKind::SetPriority,
+        )?;
+
+        let before = self
+            .platform
+            .get_efficiency_mode(proc_info.identity)
+            .ok()
+            .or(proc_info.efficiency_mode);
+
+        let mut log = OperationLogEntry::new("process", "set_efficiency_mode", actor);
+        log.target_pid = Some(proc_info.pid);
+        log.target_process = Some(proc_info.name.clone());
+        log.before_value = before.map(|b| if b { "eco_qos_on" } else { "eco_qos_off" }.to_string());
+
+        match self.platform.set_efficiency_mode(proc_info.identity, enabled) {
+            Ok(verified) => {
+                log.after_value = Some(if verified { "eco_qos_on" } else { "eco_qos_off" }.to_string());
+                log.success = true;
+
+                let saved_snapshot = {
+                    let mut guard = self.state.write();
+                    if let Some(p) = guard.processes.get_mut(&proc_info.identity) {
+                        p.efficiency_mode = Some(verified);
+                    }
+                    let entry = guard
+                        .saved_states
+                        .entry(proc_info.identity)
+                        .or_insert_with(|| SavedProcessState {
+                            identity: proc_info.identity,
+                            process_name: proc_info.name.clone(),
+                            original_priority: None,
+                            applied_priority: None,
+                            original_cpu_sets: None,
+                            applied_cpu_sets: None,
+                            original_efficiency_mode: before,
+                            applied_efficiency_mode: Some(verified),
+                            source: source.to_string(),
+                            saved_at_ms: chrono::Utc::now().timestamp_millis(),
+                        });
+                    if entry.original_efficiency_mode.is_none() {
+                        entry.original_efficiency_mode = before;
+                    }
+                    entry.applied_efficiency_mode = Some(verified);
                     Some(entry.clone())
                 };
 
@@ -389,10 +477,19 @@ impl<P: ProcessPlatform> ProcessManager<P> {
         if let (Some(orig_sets), Some(applied_sets)) =
             (&saved.original_cpu_sets, &saved.applied_cpu_sets)
             && let Ok(current) = self.platform.get_cpu_affinity(proc_info.identity)
-                && current.cpu_set_ids == *applied_sets {
+                && cpu_sets_equal(&current.cpu_set_ids, applied_sets) {
                     let verified = self.platform.set_cpu_sets(proc_info.identity, orig_sets)?;
                     restored_parts.push(format!("cpu_sets->{:?}", verified.cpu_set_ids));
                 }
+
+        if let (Some(orig_eco), Some(applied_eco)) =
+            (saved.original_efficiency_mode, saved.applied_efficiency_mode)
+            && let Ok(current) = self.platform.get_efficiency_mode(proc_info.identity)
+                && current == applied_eco
+            {
+                let verified = self.platform.set_efficiency_mode(proc_info.identity, orig_eco)?;
+                restored_parts.push(format!("eco_qos->{verified}"));
+            }
 
         self.state.write().saved_states.remove(&proc_info.identity);
 
@@ -543,6 +640,7 @@ fn process_meaningfully_changed(old: &ProcessInfo, new: &ProcessInfo) -> bool {
         || old.thread_count != new.thread_count
         || old.handle_count != new.handle_count
         || old.priority != new.priority
+        || old.efficiency_mode != new.efficiency_mode
         || old.cpu_sets != new.cpu_sets
         || old.status != new.status
         || old.managed_by_rule != new.managed_by_rule
@@ -589,6 +687,7 @@ mod tests {
                     thread_count: 4,
                     handle_count: 100,
                     priority: prios.get(&5000).copied(),
+                    efficiency_mode: Some(false),
                     cpu_sets: vec![],
                     affinity_mask: Some(0xFF),
                     username: Some("USER".into()),
@@ -614,6 +713,7 @@ mod tests {
                     thread_count: 12,
                     handle_count: 900,
                     priority: prios.get(&600).copied(),
+                    efficiency_mode: None,
                     cpu_sets: vec![],
                     affinity_mask: None,
                     username: Some("NT AUTHORITY\\SYSTEM".into()),
@@ -650,6 +750,8 @@ mod tests {
                 legacy_mask: Some(0xFF),
                 system_mask: Some(0xFF),
                 uses_cpu_sets: true,
+                mode: CpuAffinityMode::Unrestricted,
+                fallback_reason: None,
             })
         }
 
@@ -663,6 +765,8 @@ mod tests {
                 legacy_mask: Some(0xFF),
                 system_mask: Some(0xFF),
                 uses_cpu_sets: true,
+                mode: CpuAffinityMode::CpuSets,
+                fallback_reason: None,
             })
         }
 

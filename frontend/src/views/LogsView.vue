@@ -35,6 +35,9 @@
         </n-space>
 
         <n-space>
+          <n-button size="small" type="error" secondary :loading="clearing" @click="confirmClearLogs">
+            {{ t.logs.clearLogs }}
+          </n-button>
           <n-button size="small" type="info" secondary @click="exportCsv">
             {{ t.logs.exportCsv }}
           </n-button>
@@ -60,16 +63,18 @@
 
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from 'vue';
-import { NTag, useMessage, type DataTableColumns } from 'naive-ui';
+import { NTag, useDialog, useMessage, type DataTableColumns } from 'naive-ui';
 import { backend, isTauriRuntime } from '@/services/backend';
 import { useI18n } from '@/i18n';
 import { formatTimestamp, type OperationLogEntry } from '@/types/api';
 
 const message = useMessage();
+const dialog = useDialog();
 const { t, categoryLabel } = useI18n();
 
 const logs = ref<OperationLogEntry[]>([]);
 const loading = ref(false);
+const clearing = ref(false);
 const categoryFilter = ref<string>('all');
 const timeRange = ref<'1h' | '24h' | '7d' | 'all'>('24h');
 const searchQuery = ref<string>('');
@@ -128,8 +133,14 @@ const columns = computed<DataTableColumns<OperationLogEntry>>(() => [
     key: 'after_value',
     ellipsis: { tooltip: true },
     render: (r) => {
-      if (r.before_value && r.after_value) return `${r.before_value} → ${r.after_value}`;
-      return r.after_value || r.before_value || '-';
+      const base =
+        r.before_value && r.after_value
+          ? `${r.before_value} → ${r.after_value}`
+          : r.after_value || r.before_value || '';
+      if (!r.success && r.error_message) {
+        return base ? `${base} (${r.error_message})` : r.error_message;
+      }
+      return base || '-';
     },
   },
   {
@@ -208,6 +219,31 @@ async function exportJson() {
   } catch (err) {
     message.error(String(err));
   }
+}
+
+function confirmClearLogs() {
+  const isAll = categoryFilter.value === 'all';
+  const catLabel = categoryLabel(categoryFilter.value);
+  dialog.warning({
+    title: t.value.logs.clearLogsConfirmTitle,
+    content: isAll
+      ? t.value.logs.clearLogsConfirmAll
+      : t.value.logs.clearLogsConfirmCat.replace('{category}', catLabel),
+    positiveText: t.value.common.confirm,
+    negativeText: t.value.common.cancel,
+    onPositiveClick: async () => {
+      clearing.value = true;
+      try {
+        const deleted = await backend.clearOperationLogs(isAll ? null : categoryFilter.value);
+        message.success(t.value.logs.msgLogsCleared.replace('{count}', String(deleted)));
+        await loadLogs();
+      } catch (err) {
+        message.error(String(err));
+      } finally {
+        clearing.value = false;
+      }
+    },
+  });
 }
 
 onMounted(loadLogs);

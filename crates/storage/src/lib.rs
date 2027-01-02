@@ -6,4 +6,4 @@ pub mod migrations;
 pub mod repository;
 
 pub use batch_writer::{HistoryBatchBuffer, ProcessHistoryRow};
-pub use repository::{ExportPayload, StorageRepository};
+pub use repository::{format_logs_csv, ExportPayload, StorageRepository};

@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use optimizer_common::AppConfig;
 use optimizer_core::{
-    AdvancedMemoryCapabilities, BulkWorkingSetCleanResult, CpuAffinityInfo,
-    DynamicSchedulerSnapshot, MemoryHistoryPoint, OperationLogEntry, PerformanceProfile,
-    PowerPlanInfo, PriorityClass, ProcessDetail, ProcessInfo, ProcessRule, RuleConflict,
-    ServiceStatusInfo, SystemHistoryPoint, SystemMemoryInfo, SystemSnapshot, SystemStaticInfo,
-    WatchdogAlertEvent, WatchdogRule, WorkingSetCleanResult,
+    AdvancedMemoryCapabilities, BulkWorkingSetCleanResult, BundleImportSummary, CpuAffinityInfo,
+    DynamicSchedulerSnapshot, MemoryCleanEffectiveness, MemoryHistoryPoint, OperationLogEntry,
+    PerformanceProfile, PowerPlanInfo, PriorityClass, ProcessDetail, ProcessInfo, ProcessRule,
+    RuleConflict, ServiceStatusInfo, SystemHistoryPoint, SystemMemoryInfo, SystemSnapshot,
+    SystemStaticInfo, WatchdogAlertEvent, WatchdogRule, WorkingSetCleanResult,
 };
 use tauri::{AppHandle, State};
 
@@ -96,6 +96,18 @@ pub async fn set_process_cpu_sets(
 }
 
 #[tauri::command]
+pub async fn set_process_efficiency_mode(
+    state: State<'_, Arc<AppState>>,
+    pid: u32,
+    enabled: bool,
+) -> CmdResult<bool> {
+    state
+        .set_process_efficiency_mode(pid, enabled)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn restore_process_original(
     state: State<'_, Arc<AppState>>,
     pid: u32,
@@ -154,6 +166,16 @@ pub async fn get_memory_clean_history(
     state: State<'_, Arc<AppState>>,
 ) -> CmdResult<Vec<WorkingSetCleanResult>> {
     state.get_memory_clean_history().await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn get_memory_clean_effectiveness(
+    state: State<'_, Arc<AppState>>,
+) -> CmdResult<Vec<MemoryCleanEffectiveness>> {
+    state
+        .get_memory_clean_effectiveness()
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -337,6 +359,14 @@ pub async fn get_operation_logs(
 }
 
 #[tauri::command]
+pub async fn clear_operation_logs(
+    state: State<'_, Arc<AppState>>,
+    category: Option<String>,
+) -> CmdResult<usize> {
+    state.clear_operation_logs(category).await.map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn export_logs_csv(
     state: State<'_, Arc<AppState>>,
     category: Option<String>,
@@ -371,6 +401,19 @@ pub async fn purge_old_data(state: State<'_, Arc<AppState>>) -> CmdResult<usize>
 #[tauri::command]
 pub async fn export_data_json(state: State<'_, Arc<AppState>>) -> CmdResult<String> {
     state.export_data_json().await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_rules_bundle(state: State<'_, Arc<AppState>>) -> CmdResult<String> {
+    state.export_rules_bundle().await.map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn import_rules_bundle(
+    state: State<'_, Arc<AppState>>,
+    json: String,
+) -> CmdResult<BundleImportSummary> {
+    state.import_rules_bundle(json).await.map_err(map_err)
 }
 
 #[tauri::command]

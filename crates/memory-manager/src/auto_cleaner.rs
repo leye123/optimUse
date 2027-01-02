@@ -182,6 +182,11 @@ mod tests {
             kernel_nonpaged_bytes: 0,
             page_size_bytes: 4096,
             standby_bytes: None,
+            standby_core_bytes: None,
+            standby_normal_bytes: None,
+            standby_reserve_bytes: None,
+            modified_page_list_bytes: None,
+            free_and_zero_bytes: None,
             timestamp_ms: 0,
         }
     }
@@ -203,6 +208,7 @@ mod tests {
             thread_count: 4,
             handle_count: 50,
             priority: Some(PriorityClass::Normal),
+            efficiency_mode: Some(false),
             cpu_sets: vec![],
             affinity_mask: None,
             username: None,

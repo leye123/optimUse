@@ -171,30 +171,71 @@ pub fn uninstall_service() -> Result<()> {
     Ok(())
 }
 
-/// Starts the installed Windows service via SCM.
+/// Starts the installed Windows service via SCM and waits up to 10 seconds for `Running` state.
 pub fn start_service() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|e| OptimizerError::ServiceError(format!("Open SCM failed: {e}")))?;
     let service = manager
         .open_service(SERVICE_NAME, ServiceAccess::START | ServiceAccess::QUERY_STATUS)
         .map_err(|e| OptimizerError::ServiceError(format!("Open service failed: {e}")))?;
+
+    if let Ok(st) = service.query_status()
+        && st.current_state == ServiceState::Running
+    {
+        return Ok(());
+    }
+
     service
         .start(&[] as &[OsString])
         .map_err(|e| OptimizerError::ServiceError(format!("Start service failed: {e}")))?;
+
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(500));
+        if let Ok(st) = service.query_status() {
+            if st.current_state == ServiceState::Running {
+                return Ok(());
+            }
+            if st.current_state == ServiceState::Stopped {
+                return Err(OptimizerError::ServiceError(
+                    "Service transitioned back to Stopped immediately after start".to_string(),
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
-/// Stops the running Windows service via SCM.
+/// Stops the running Windows service via SCM and waits up to 10 seconds for `Stopped` state.
 pub fn stop_service() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|e| OptimizerError::ServiceError(format!("Open SCM failed: {e}")))?;
     let service = manager
         .open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)
         .map_err(|e| OptimizerError::ServiceError(format!("Open service failed: {e}")))?;
+
+    if let Ok(st) = service.query_status()
+        && st.current_state == ServiceState::Stopped
+    {
+        return Ok(());
+    }
+
     service
         .stop()
         .map_err(|e| OptimizerError::ServiceError(format!("Stop service failed: {e}")))?;
-    Ok(())
+
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(500));
+        if let Ok(st) = service.query_status()
+            && st.current_state == ServiceState::Stopped
+        {
+            return Ok(());
+        }
+    }
+
+    Err(OptimizerError::Timeout(
+        "Timed out waiting for RustSystemOptimizerService to reach Stopped state".to_string(),
+    ))
 }
 
 /// Queries whether the service is installed and currently running (works without admin rights).

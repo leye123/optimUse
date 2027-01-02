@@ -5,9 +5,9 @@
 
 use optimizer_common::{utc_now_ms, AppConfig, OptimizerError, Result};
 use optimizer_core::{
-    rules::validate_rule, validate_watchdog_rule, MetricStatus, OperationLogEntry, OperationStatus,
-    PerformanceProfile, PowerPlatform, PriorityClass, ProcessPlatform, ProcessRule,
-    ServiceStatusInfo, WatchdogRule,
+    rules::validate_rule, validate_watchdog_rule, BundleImportSummary, MetricStatus,
+    OperationLogEntry, OperationStatus, PerformanceProfile, PowerPlatform, PriorityClass,
+    ProcessPlatform, ProcessRule, RulesProfilesBundle, ServiceStatusInfo, WatchdogRule,
 };
 use optimizer_ipc::{ClientIdentity, IpcCommand, IpcRequest};
 use optimizer_monitor::MonitorAutomationFlags;
@@ -15,7 +15,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::authorization::{
-    authorize_command, extract_target_pid, filter_processes_for_permission, PermissionLevel,
+    authorize_command, extract_target_pid, filter_processes_for_permission,
+    is_operation_log_visible_to_client, redact_process_for_client, PermissionLevel,
 };
 use super::ServiceRuntime;
 
@@ -43,24 +44,58 @@ impl ServiceRuntime {
         ) {
             Ok(level) => level,
             Err(err) => {
-                tracing::warn!(
-                    command = ?req.command,
-                    client_pid = client.pid,
-                    client_session = client.session_id,
-                    client_user = ?client.username,
-                    client_sid = ?client.user_sid,
-                    elevated = client.is_elevated,
-                    error = %err,
-                    "Denied unauthorized IPC request"
-                );
-                let mut log = OperationLogEntry::new("ipc", "authorization_denied", &actor);
-                log.target_pid = target_proc.as_ref().map(|p| p.pid).or_else(|| extract_target_pid(req));
-                log.target_process = target_proc.as_ref().map(|p| p.name.clone());
-                log.before_value = Some(format!("{:?}", req.command));
-                log.success = false;
-                log.status = Some(OperationStatus::AccessDenied);
-                log.error_message = Some(err.to_string());
-                let _ = self.storage.insert_operation_log(&log);
+                // Always deny unauthorized requests, but coalesce duplicate audit log rows for
+                // the same `(client_pid, command)` within 60s so polling commands like
+                // `ReportForegroundPid` cannot flood SQLite `operation_logs`.
+                let cmd_name = format!("{:?}", req.command);
+                let should_audit = {
+                    let now = std::time::Instant::now();
+                    let mut map = self.denied_audit_cooldown.lock();
+                    if map.len() > 256 {
+                        map.retain(|_, ts| now.saturating_duration_since(*ts).as_secs() < 60);
+                    }
+                    let key = (client.pid, cmd_name.clone());
+                    match map.get(&key) {
+                        Some(last) if now.saturating_duration_since(*last).as_secs() < 60 => false,
+                        _ => {
+                            map.insert(key, now);
+                            true
+                        }
+                    }
+                };
+
+                if should_audit {
+                    tracing::warn!(
+                        command = ?req.command,
+                        client_pid = client.pid,
+                        client_session = client.session_id,
+                        client_user = ?client.username,
+                        client_sid = ?client.user_sid,
+                        client_exe = ?client.exe_path,
+                        elevated = client.is_elevated,
+                        error = %err,
+                        "Denied unauthorized IPC request"
+                    );
+                    let mut log = OperationLogEntry::new("ipc", "authorization_denied", &actor);
+                    log.target_pid = target_proc
+                        .as_ref()
+                        .map(|p| p.pid)
+                        .or_else(|| extract_target_pid(req));
+                    log.target_process = target_proc.as_ref().map(|p| p.name.clone());
+                    log.before_value = Some(cmd_name);
+                    log.after_value = client.exe_path.clone();
+                    log.success = false;
+                    log.status = Some(OperationStatus::AccessDenied);
+                    log.error_message = Some(err.to_string());
+                    let _ = self.storage.insert_operation_log(&log);
+                } else {
+                    tracing::debug!(
+                        command = ?req.command,
+                        client_pid = client.pid,
+                        error = %err,
+                        "Denied repeated unauthorized IPC request (audit coalesced)"
+                    );
+                }
                 return Err(err);
             }
         };
@@ -88,14 +123,16 @@ impl ServiceRuntime {
             | IpcCommand::GetProcessDetail
             | IpcCommand::SetProcessPriority
             | IpcCommand::SetProcessCpuSets
+            | IpcCommand::SetProcessEfficiencyMode
             | IpcCommand::RestoreProcessOriginal
             | IpcCommand::TerminateProcess
             | IpcCommand::SuspendProcess
-            | IpcCommand::ResumeProcess => self.handle_process_cmd(req, &actor),
+            | IpcCommand::ResumeProcess => self.handle_process_cmd(client, req, &actor),
 
             IpcCommand::GetMemoryInfo
             | IpcCommand::GetMemoryHistory
             | IpcCommand::GetMemoryCleanHistory
+            | IpcCommand::GetMemoryCleanEffectiveness
             | IpcCommand::GetAdvancedMemoryCapabilities
             | IpcCommand::CleanProcessWorkingSet
             | IpcCommand::CleanAllUserWorkingSets => {
@@ -115,15 +152,18 @@ impl ServiceRuntime {
             | IpcCommand::UpsertPerformanceProfile
             | IpcCommand::DeletePerformanceProfile
             | IpcCommand::ActivatePerformanceMode
+            | IpcCommand::ExportRulesBundle
+            | IpcCommand::ImportRulesBundle
             | IpcCommand::ListPowerPlans
             | IpcCommand::SetActivePowerPlan => self.handle_rules_and_modes_cmd(req, &actor),
 
             IpcCommand::GetOperationLogs
+            | IpcCommand::ClearOperationLogs
             | IpcCommand::ExportLogsCsv
             | IpcCommand::GetAppConfig
             | IpcCommand::UpdateAppConfig
             | IpcCommand::PurgeOldData
-            | IpcCommand::ExportDataJson => self.handle_logs_and_config_cmd(req, &actor),
+            | IpcCommand::ExportDataJson => self.handle_logs_and_config_cmd(client, req, &actor),
         }
     }
 
@@ -236,10 +276,21 @@ impl ServiceRuntime {
         }
     }
 
-    fn handle_process_cmd(&self, req: &IpcRequest, actor: &str) -> Result<Value> {
+    fn handle_process_cmd(
+        &self,
+        client: &ClientIdentity,
+        req: &IpcRequest,
+        actor: &str,
+    ) -> Result<Value> {
         match req.command {
             IpcCommand::GetProcessList => {
-                Ok(serde_json::to_value(self.process_mgr.list_processes())?)
+                let mut procs = self.process_mgr.list_processes();
+                if !client.is_elevated {
+                    for p in &mut procs {
+                        redact_process_for_client(client, p);
+                    }
+                }
+                Ok(serde_json::to_value(procs)?)
             }
 
             IpcCommand::GetProcessDetail => {
@@ -256,7 +307,8 @@ impl ServiceRuntime {
                         .collect(),
                     None => Vec::new(),
                 };
-                let detail = self.process_mgr.get_process_detail(args.pid, matching_ids)?;
+                let mut detail = self.process_mgr.get_process_detail(args.pid, matching_ids)?;
+                redact_process_for_client(client, &mut detail.info);
                 Ok(serde_json::to_value(detail)?)
             }
 
@@ -298,6 +350,23 @@ impl ServiceRuntime {
                 }
                 let _ = self.storage.insert_operation_log(&log);
                 Ok(serde_json::to_value(verified)?)
+            }
+
+            IpcCommand::SetProcessEfficiencyMode => {
+                #[derive(Deserialize)]
+                struct Args {
+                    pid: u32,
+                    enabled: bool,
+                }
+                let args: Args = serde_json::from_value(req.payload.clone())?;
+                let (verified, log, saved) = self
+                    .process_mgr
+                    .set_efficiency_mode(args.pid, args.enabled, "manual", actor)?;
+                if let Some(s) = saved {
+                    let _ = self.storage.save_process_state(&s);
+                }
+                let _ = self.storage.insert_operation_log(&log);
+                Ok(json!({ "efficiency_mode": verified }))
             }
 
             IpcCommand::RestoreProcessOriginal => {
@@ -386,6 +455,10 @@ impl ServiceRuntime {
 
             IpcCommand::GetMemoryCleanHistory => {
                 Ok(serde_json::to_value(self.memory_mgr.clean_history())?)
+            }
+
+            IpcCommand::GetMemoryCleanEffectiveness => {
+                Ok(serde_json::to_value(self.memory_mgr.effectiveness_history())?)
             }
 
             IpcCommand::GetAdvancedMemoryCapabilities => {
@@ -584,7 +657,114 @@ impl ServiceRuntime {
                     let _ = self.storage.save_app_config(&cfg);
                     let _ = cfg.save_to_file(&self.paths.config_file);
                 }
+                self.sync_rollback_snapshots();
                 Ok(json!({ "active_mode": args.id }))
+            }
+
+            IpcCommand::ExportRulesBundle => {
+                let bundle = RulesProfilesBundle {
+                    version: 1,
+                    exported_at_ms: utc_now_ms(),
+                    rules: self.storage.list_rules()?,
+                    watchdog_rules: self.storage.list_watchdog_rules()?,
+                    performance_profiles: self.storage.list_performance_profiles()?,
+                };
+                let json_str = serde_json::to_string_pretty(&bundle)?;
+                Ok(json!({ "json": json_str }))
+            }
+
+            IpcCommand::ImportRulesBundle => {
+                #[derive(Deserialize)]
+                struct Args {
+                    json: String,
+                }
+                let args: Args = serde_json::from_value(req.payload.clone())?;
+                if args.json.len() > 2 * 1024 * 1024 {
+                    return Err(OptimizerError::InvalidArgument(
+                        "Rules bundle JSON exceeds 2 MiB safety limit".to_string(),
+                    ));
+                }
+                let bundle: RulesProfilesBundle = serde_json::from_str(&args.json)?;
+                let mut summary = BundleImportSummary::default();
+                let now = utc_now_ms();
+
+                for mut rule in bundle.rules {
+                    if let Err(err) = validate_rule(&rule) {
+                        summary.skipped_count += 1;
+                        summary
+                            .warnings
+                            .push(format!("Skipped rule '{}': {err}", rule.rule_name));
+                        continue;
+                    }
+                    if rule.rule_id.trim().is_empty() {
+                        rule.rule_id = uuid::Uuid::new_v4().to_string();
+                    }
+                    if rule.created_at == 0 {
+                        rule.created_at = now;
+                    }
+                    rule.updated_at = now;
+                    self.storage.upsert_rule(&rule)?;
+                    summary.imported_rules += 1;
+                }
+
+                for mut wd in bundle.watchdog_rules {
+                    if let Err(err) = validate_watchdog_rule(&wd) {
+                        summary.skipped_count += 1;
+                        summary
+                            .warnings
+                            .push(format!("Skipped watchdog '{}': {err}", wd.name));
+                        continue;
+                    }
+                    if wd.id.trim().is_empty() {
+                        wd.id = uuid::Uuid::new_v4().to_string();
+                    }
+                    if wd.created_at == 0 {
+                        wd.created_at = now;
+                    }
+                    wd.updated_at = now;
+                    self.storage.upsert_watchdog_rule(&wd)?;
+                    summary.imported_watchdogs += 1;
+                }
+
+                for profile in bundle.performance_profiles {
+                    if profile.id.trim().is_empty()
+                        || profile.name.trim().is_empty()
+                        || profile
+                            .target_priority
+                            .is_some_and(PriorityClass::is_dangerous)
+                    {
+                        summary.skipped_count += 1;
+                        summary.warnings.push(format!(
+                            "Skipped invalid or dangerous profile '{}'",
+                            profile.name
+                        ));
+                        continue;
+                    }
+                    self.storage.upsert_performance_profile(&profile)?;
+                    summary.imported_profiles += 1;
+                }
+
+                let all_rules = self.storage.list_rules()?;
+                let restore_logs =
+                    self.rule_engine
+                        .sync_rules(all_rules, &self.platform, &self.process_mgr);
+                for l in restore_logs {
+                    let _ = self.storage.insert_operation_log(&l);
+                }
+                self.watchdog.set_rules(self.storage.list_watchdog_rules()?);
+                self.mode_controller
+                    .set_profiles(self.storage.list_performance_profiles()?);
+
+                let mut log = OperationLogEntry::new("rule", "import_rules_bundle", actor);
+                log.after_value = Some(format!(
+                    "rules={}, watchdogs={}, profiles={}, skipped={}",
+                    summary.imported_rules,
+                    summary.imported_watchdogs,
+                    summary.imported_profiles,
+                    summary.skipped_count
+                ));
+                let _ = self.storage.insert_operation_log(&log);
+                Ok(serde_json::to_value(summary)?)
             }
 
             IpcCommand::ListPowerPlans => {
@@ -608,7 +788,12 @@ impl ServiceRuntime {
         }
     }
 
-    fn handle_logs_and_config_cmd(&self, req: &IpcRequest, actor: &str) -> Result<Value> {
+    fn handle_logs_and_config_cmd(
+        &self,
+        client: &ClientIdentity,
+        req: &IpcRequest,
+        actor: &str,
+    ) -> Result<Value> {
         match req.command {
             IpcCommand::GetOperationLogs => {
                 #[derive(Deserialize, Default)]
@@ -624,13 +809,33 @@ impl ServiceRuntime {
                 }
                 let args: Args = serde_json::from_value(req.payload.clone()).unwrap_or_default();
                 let _ = self.batch_buffer.flush(&self.storage);
-                let logs = self.storage.query_operation_logs(
+                let mut logs = self.storage.query_operation_logs(
                     args.category.as_deref(),
                     args.since_ms,
                     args.search.as_deref(),
                     args.limit,
                 )?;
+                if !client.is_elevated {
+                    logs.retain(|l| is_operation_log_visible_to_client(client, l));
+                }
                 Ok(serde_json::to_value(logs)?)
+            }
+
+            IpcCommand::ClearOperationLogs => {
+                #[derive(Deserialize, Default)]
+                struct Args {
+                    category: Option<String>,
+                }
+                let args: Args = serde_json::from_value(req.payload.clone()).unwrap_or_default();
+                let _ = self.batch_buffer.flush(&self.storage);
+                let deleted = self.storage.clear_operation_logs(args.category.as_deref())?;
+                tracing::info!(
+                    actor = actor,
+                    category = ?args.category,
+                    deleted_rows = deleted,
+                    "Administrator manually cleared operation logs"
+                );
+                Ok(json!({ "deleted_rows": deleted }))
             }
 
             IpcCommand::ExportLogsCsv => {
@@ -647,12 +852,23 @@ impl ServiceRuntime {
                 }
                 let args: Args = serde_json::from_value(req.payload.clone()).unwrap_or_default();
                 let _ = self.batch_buffer.flush(&self.storage);
-                let csv = self.storage.export_logs_csv(
-                    args.category.as_deref(),
-                    args.since_ms,
-                    args.search.as_deref(),
-                    args.limit,
-                )?;
+                let csv = if client.is_elevated {
+                    self.storage.export_logs_csv(
+                        args.category.as_deref(),
+                        args.since_ms,
+                        args.search.as_deref(),
+                        args.limit,
+                    )?
+                } else {
+                    let mut logs = self.storage.query_operation_logs(
+                        args.category.as_deref(),
+                        args.since_ms,
+                        args.search.as_deref(),
+                        args.limit,
+                    )?;
+                    logs.retain(|l| is_operation_log_visible_to_client(client, l));
+                    optimizer_storage::format_logs_csv(&logs)
+                };
                 Ok(json!({ "csv": csv }))
             }
 
@@ -663,6 +879,7 @@ impl ServiceRuntime {
                 next.normalize();
                 self.storage.save_app_config(&next)?;
                 next.save_to_file(&self.paths.config_file)?;
+                let _ = optimizer_common::update_log_level(&next.log_level);
                 *self.config.write() = next.clone();
                 let log = OperationLogEntry::new("service", "update_config", actor);
                 let _ = self.storage.insert_operation_log(&log);
@@ -672,7 +889,9 @@ impl ServiceRuntime {
             IpcCommand::PurgeOldData => {
                 let days = self.config.read().history_retention_days;
                 let purged = self.storage.purge_old_data(days)?;
-                Ok(json!({ "deleted_rows": purged }))
+                let pruned_files =
+                    optimizer_common::cleanup_old_log_files(&self.paths.log_dir, days);
+                Ok(json!({ "deleted_rows": purged, "deleted_log_files": pruned_files }))
             }
 
             IpcCommand::ExportDataJson => {

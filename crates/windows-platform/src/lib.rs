@@ -66,6 +66,14 @@ impl ProcessPlatform for WindowsPlatform {
         process::affinity::set_process_cpu_sets(identity, cpu_set_ids)
     }
 
+    fn get_efficiency_mode(&self, identity: ProcessIdentity) -> Result<bool> {
+        process::efficiency::get_efficiency_mode(identity)
+    }
+
+    fn set_efficiency_mode(&self, identity: ProcessIdentity, enabled: bool) -> Result<bool> {
+        process::efficiency::set_efficiency_mode(identity, enabled)
+    }
+
     fn terminate_process(&self, identity: ProcessIdentity) -> Result<()> {
         process::control::terminate_process(identity)
     }

@@ -44,6 +44,13 @@
         <CpuSetsPicker v-model="selectedCpuSets" :cpu-sets="appStore.staticInfo?.cpu_sets || []" />
       </n-form-item>
 
+      <n-form-item :label="t.rules.efficiencyModeLabel">
+        <n-select
+          v-model:value="ecoSelectValue"
+          :options="ecoOptions"
+        />
+      </n-form-item>
+
       <n-form-item :label="t.rules.memCleanEnabled">
         <n-switch v-model:value="form.memory_cleaning_enabled" />
       </n-form-item>
@@ -114,6 +121,7 @@ function blankRule(): ProcessRule {
     matching_mode: 'exact_name',
     priority: 'below_normal',
     cpu_sets: null,
+    efficiency_mode: null,
     memory_cleaning_enabled: false,
     power_plan_guid: null,
     restore_on_exit: false,
@@ -133,6 +141,13 @@ const form = ref<ProcessRule>(blankRule());
 const exePath = ref('');
 const parentName = ref('');
 const selectedCpuSets = ref<number[]>([]);
+const ecoSelectValue = ref<'unchanged' | 'enable' | 'disable'>('unchanged');
+
+const ecoOptions = computed(() => [
+  { label: t.value.rules.unchanged, value: 'unchanged' },
+  { label: t.value.rules.ecoEnable, value: 'enable' },
+  { label: t.value.rules.ecoDisable, value: 'disable' },
+]);
 
 const matchModeOptions = computed(() => [
   { label: t.value.rules.matchExact, value: 'exact_name' },
@@ -155,11 +170,18 @@ watch(
       exePath.value = props.initialRule.executable_path || '';
       parentName.value = props.initialRule.parent_process_name || '';
       selectedCpuSets.value = [...(props.initialRule.cpu_sets || [])];
+      ecoSelectValue.value =
+        props.initialRule.efficiency_mode === true
+          ? 'enable'
+          : props.initialRule.efficiency_mode === false
+            ? 'disable'
+            : 'unchanged';
     } else {
       form.value = blankRule();
       exePath.value = '';
       parentName.value = '';
       selectedCpuSets.value = [];
+      ecoSelectValue.value = 'unchanged';
     }
   },
   { immediate: true },
@@ -173,6 +195,12 @@ async function handleSave() {
       executable_path: exePath.value.trim() || null,
       parent_process_name: parentName.value.trim() || null,
       cpu_sets: selectedCpuSets.value.length > 0 ? selectedCpuSets.value : null,
+      efficiency_mode:
+        ecoSelectValue.value === 'enable'
+          ? true
+          : ecoSelectValue.value === 'disable'
+            ? false
+            : null,
     };
     await backend.upsertRule(payload);
     message.success(t.value.rules.msgRuleSaved);

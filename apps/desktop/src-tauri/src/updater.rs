@@ -16,6 +16,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
+use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use optimizer_common::{is_valid_github_repo, OptimizerError, Result};
+use optimizer_windows::process::control::is_current_process_elevated;
 use reqwest::redirect::Policy;
 use reqwest::StatusCode;
 use semver::Version;
@@ -31,6 +33,15 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use url::Url;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    GetLastError, HWND, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN,
+    TRUST_E_SUBJECT_FORM_UNKNOWN,
+};
+use windows::Win32::Security::WinTrust::{
+    WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+    WINTRUST_DATA_PROVIDER_FLAGS, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
+    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
     KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
@@ -130,6 +141,18 @@ pub struct UpdateDownloadProgress {
     pub phase: String,
 }
 
+/// Windows Authenticode signature verification status produced via documented `WinVerifyTrust`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthenticodeStatus {
+    /// Embedded Authenticode signature validated cleanly by Windows Trust Provider.
+    Verified,
+    /// Executable carries no embedded Authenticode signature (typical for community OSS builds).
+    Unsigned,
+    /// Signature is corrupt, tampered, expired, or untrusted — rejected and deleted immediately.
+    Invalid,
+}
+
 /// Result returned after downloading and verifying an installer asset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateDownloadResult {
@@ -139,6 +162,8 @@ pub struct UpdateDownloadResult {
     pub sha256: String,
     pub expected_sha256: Option<String>,
     pub checksum_verified: bool,
+    pub authenticode_status: AuthenticodeStatus,
+    pub authenticode_detail: Option<String>,
     pub detected_install_dir: Option<String>,
 }
 
@@ -715,6 +740,17 @@ pub async fn download_update_asset(
         false
     };
 
+    // Inspect Windows Authenticode signature via documented WinVerifyTrust.
+    // Any corrupt/tampered/invalid signature is rejected and deleted immediately.
+    let (authenticode_status, authenticode_detail) = verify_authenticode_signature(&part_path);
+    if authenticode_status == AuthenticodeStatus::Invalid {
+        let _ = fs::remove_file(&part_path);
+        return Err(OptimizerError::UpdateError(format!(
+            "Installer Authenticode signature verification FAILED (deleted untrusted/tampered file): {}",
+            authenticode_detail.unwrap_or_else(|| "invalid digital signature".to_string())
+        )));
+    }
+
     if final_path.exists() {
         let _ = fs::remove_file(&final_path);
     }
@@ -729,9 +765,91 @@ pub async fn download_update_asset(
         sha256: actual_sha256,
         expected_sha256,
         checksum_verified,
+        authenticode_status,
+        authenticode_detail,
         detected_install_dir: detect_install_directory()
             .map(|p| strip_extended_prefix(&p)),
     })
+}
+
+/// Verifies a local Windows PE/MSI installer using the documented Win32 `WinVerifyTrust` API.
+/// Always closes the WinTrust state handle cleanly (`WTD_STATEACTION_CLOSE`).
+pub fn verify_authenticode_signature(file_path: &Path) -> (AuthenticodeStatus, Option<String>) {
+    let clean_path = strip_extended_prefix(file_path);
+    let mut path_w = to_wide_null(&clean_path);
+
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(path_w.as_ptr()),
+        ..Default::default()
+    };
+
+    let mut trust_data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &mut file_info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WINTRUST_DATA_PROVIDER_FLAGS(0),
+        ..Default::default()
+    };
+
+    let mut action_guid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: `trust_data` and `file_info` have valid `cbStruct` sizes and `path_w` remains alive
+    // across both the verify and close `WinVerifyTrust` calls.
+    let status = unsafe {
+        WinVerifyTrust(
+            HWND::default(),
+            &mut action_guid,
+            &mut trust_data as *mut WINTRUST_DATA as *mut core::ffi::c_void,
+        )
+    };
+    let last_err = unsafe { GetLastError() };
+
+    // Release WinTrust state resources immediately.
+    trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: Matches the prior `WTD_STATEACTION_VERIFY` call on `trust_data`.
+    let _ = unsafe {
+        WinVerifyTrust(
+            HWND::default(),
+            &mut action_guid,
+            &mut trust_data as *mut WINTRUST_DATA as *mut core::ffi::c_void,
+        )
+    };
+    let _ = &mut path_w;
+
+    if status == 0 {
+        return (
+            AuthenticodeStatus::Verified,
+            Some("Valid Windows Authenticode signature".to_string()),
+        );
+    }
+
+    if status == TRUST_E_NOSIGNATURE.0 {
+        let code = last_err.0 as i32;
+        if code == TRUST_E_NOSIGNATURE.0
+            || code == TRUST_E_SUBJECT_FORM_UNKNOWN.0
+            || code == TRUST_E_PROVIDER_UNKNOWN.0
+            || code == 0
+        {
+            return (
+                AuthenticodeStatus::Unsigned,
+                Some("No Authenticode digital signature embedded".to_string()),
+            );
+        }
+        return (
+            AuthenticodeStatus::Invalid,
+            Some(format!("Corrupt signature metadata (0x{:08X})", last_err.0)),
+        );
+    }
+
+    (
+        AuthenticodeStatus::Invalid,
+        Some(format!("WinVerifyTrust rejected signature (0x{:08X})", status as u32)),
+    )
 }
 
 /// Resolves the existing installation folder so in-place updates overwrite it automatically
@@ -756,7 +874,7 @@ pub fn detect_install_directory() -> Option<PathBuf> {
     read_hklm_install_location().map(PathBuf::from)
 }
 
-/// Builds NSIS command-line switches for silent in-place updates (`/S /RELAUNCH /D=<dir>`)
+/// Builds NSIS command-line switches for silent in-place updates (`/S /RELAUNCH [/KEEP_ELEVATED] /D=<dir>`)
 /// or pre-populated interactive installs (`/D=<dir>`).
 ///
 /// Per NSIS specification, `/D=` MUST be the last switch and MUST NOT wrap `<dir>` in quotes
@@ -765,6 +883,7 @@ pub fn build_installer_launch_params(
     installer_filename: &str,
     install_dir: Option<&str>,
     silent: bool,
+    keep_elevated: bool,
 ) -> Option<String> {
     if !installer_filename.to_ascii_lowercase().ends_with(".exe") {
         return None;
@@ -775,17 +894,20 @@ pub fn build_installer_launch_params(
         .map(|s| s.trim_matches('"').trim_end_matches(['\\', '/']))
         .filter(|s| !s.is_empty() && !s.contains('\0'));
 
-    match (silent, cleaned_dir) {
-        (true, Some(dir)) => Some(format!("/S /RELAUNCH /D={dir}")),
-        (true, None) => Some("/S /RELAUNCH".to_string()),
-        (false, Some(dir)) => Some(format!("/D={dir}")),
-        (false, None) => None,
+    match (silent, keep_elevated, cleaned_dir) {
+        (true, true, Some(dir)) => Some(format!("/S /RELAUNCH /KEEP_ELEVATED /D={dir}")),
+        (true, true, None) => Some("/S /RELAUNCH /KEEP_ELEVATED".to_string()),
+        (true, false, Some(dir)) => Some(format!("/S /RELAUNCH /D={dir}")),
+        (true, false, None) => Some("/S /RELAUNCH".to_string()),
+        (false, _, Some(dir)) => Some(format!("/D={dir}")),
+        (false, _, None) => None,
     }
 }
 
 /// Launches a previously downloaded installer strictly contained inside `updates_dir` via Win32
-/// `ShellExecuteW`. When `silent` is true, passes `/S /RELAUNCH /D=<install_dir>` so NSIS updates
-/// silently in place, restarts the service, and automatically relaunches the updated GUI.
+/// `ShellExecuteW`. Re-verifies Authenticode integrity right before execution to guard against
+/// tampering, and passes `/KEEP_ELEVATED` only when the calling GUI is already elevated so
+/// standard-user sessions relaunch cleanly de-elevated after silent updates.
 pub fn launch_downloaded_installer(
     updates_dir: &Path,
     installer_path: &str,
@@ -812,8 +934,23 @@ pub fn launch_downloaded_installer(
         .ok_or_else(|| OptimizerError::InvalidArgument("Invalid installer path".to_string()))?;
     let _ = sanitize_download_filename(file_name)?;
 
+    // Defense-in-depth TOCTOU check before executing installer.
+    let (auth_status, auth_detail) = verify_authenticode_signature(&canonical_file);
+    if auth_status == AuthenticodeStatus::Invalid {
+        return Err(OptimizerError::UpdateError(format!(
+            "Refusing to launch installer with invalid Authenticode signature: {}",
+            auth_detail.unwrap_or_else(|| "invalid signature".to_string())
+        )));
+    }
+
     let install_dir = detect_install_directory().map(|p| strip_extended_prefix(&p));
-    let params = build_installer_launch_params(file_name, install_dir.as_deref(), silent);
+    let keep_elevated = is_current_process_elevated();
+    let params = build_installer_launch_params(
+        file_name,
+        install_dir.as_deref(),
+        silent,
+        keep_elevated,
+    );
 
     // Strip extended `\\?\` prefix for ShellExecuteW compatibility.
     let clean_file = strip_extended_prefix(&canonical_file);
@@ -1076,28 +1213,85 @@ mod tests {
             build_installer_launch_params(
                 "RustSystemOptimizer-0.2.1-x64-Setup.exe",
                 Some(r"D:\My Tools\RustSystemOptimizer\"),
-                true
+                true,
+                false,
             )
             .as_deref(),
             Some(r"/S /RELAUNCH /D=D:\My Tools\RustSystemOptimizer")
         );
         assert_eq!(
-            build_installer_launch_params("RustSystemOptimizer-0.2.1-x64-Setup.exe", None, true)
-                .as_deref(),
+            build_installer_launch_params(
+                "RustSystemOptimizer-0.2.1-x64-Setup.exe",
+                Some(r"D:\My Tools\RustSystemOptimizer\"),
+                true,
+                true,
+            )
+            .as_deref(),
+            Some(r"/S /RELAUNCH /KEEP_ELEVATED /D=D:\My Tools\RustSystemOptimizer")
+        );
+        assert_eq!(
+            build_installer_launch_params(
+                "RustSystemOptimizer-0.2.1-x64-Setup.exe",
+                None,
+                true,
+                false,
+            )
+            .as_deref(),
             Some("/S /RELAUNCH")
         );
         assert_eq!(
             build_installer_launch_params(
                 "RustSystemOptimizer-0.2.1-x64-Setup.exe",
                 Some(r"C:\Program Files\RustSystemOptimizer"),
-                false
+                false,
+                false,
             )
             .as_deref(),
             Some(r"/D=C:\Program Files\RustSystemOptimizer")
         );
         assert_eq!(
-            build_installer_launch_params("RustSystemOptimizer-0.2.1-x64.msi", Some(r"D:\App"), true),
+            build_installer_launch_params(
+                "RustSystemOptimizer-0.2.1-x64.msi",
+                Some(r"D:\App"),
+                true,
+                false,
+            ),
             None
+        );
+    }
+
+    #[test]
+    fn verifies_real_windows_authenticode_signed_and_unsigned_files() {
+        // 1. Real Windows signed system executable (explorer.exe has an embedded Authenticode signature).
+        let explorer = Path::new(r"C:\Windows\explorer.exe");
+        if explorer.exists() {
+            let (status, detail) = verify_authenticode_signature(explorer);
+            assert_eq!(
+                status,
+                AuthenticodeStatus::Verified,
+                "explorer.exe should verify as signed: {detail:?}"
+            );
+        }
+
+        // 2. Real unsigned valid PE executable (our own compiled test runner binary).
+        let self_exe = std::env::current_exe().expect("current_exe");
+        let (self_status, self_detail) = verify_authenticode_signature(&self_exe);
+        assert_eq!(
+            self_status,
+            AuthenticodeStatus::Unsigned,
+            "unsigned Rust test binary should report Unsigned: {self_detail:?}"
+        );
+
+        // 3. Corrupt / truncated non-PE file disguised as .exe MUST be rejected as Invalid!
+        let corrupt_path =
+            std::env::temp_dir().join(format!("rso_corrupt_test_{}.exe", std::process::id()));
+        fs::write(&corrupt_path, b"MZ-not-a-valid-pe-binary").expect("write dummy exe");
+        let (corrupt_status, corrupt_detail) = verify_authenticode_signature(&corrupt_path);
+        let _ = fs::remove_file(&corrupt_path);
+        assert_eq!(
+            corrupt_status,
+            AuthenticodeStatus::Invalid,
+            "corrupt disguised .exe must be rejected as Invalid: {corrupt_detail:?}"
         );
     }
 

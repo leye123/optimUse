@@ -47,6 +47,21 @@
           </span>
         </div>
       </n-card>
+      <n-card size="small">
+        <div class="kpi-card">
+          <span class="kpi-label">{{ t.memory.standbyList }}</span>
+          <span class="kpi-value tabular-nums" style="font-size: 19px">
+            {{ formatBytes(mem?.standby_bytes) }}
+          </span>
+          <span class="kpi-sub tabular-nums">
+            {{ t.memory.standbyBreakdown }}:
+            {{ formatBytes(mem?.standby_core_bytes) }} /
+            {{ formatBytes(mem?.standby_normal_bytes) }} /
+            {{ formatBytes(mem?.standby_reserve_bytes) }} ·
+            {{ t.memory.modifiedList }}: {{ formatBytes(mem?.modified_page_list_bytes) }}
+          </span>
+        </div>
+      </n-card>
     </div>
 
     <!-- Memory History Curve with Time Range Selector -->
@@ -221,6 +236,20 @@
         :row-key="(r: WorkingSetCleanResult) => `${r.timestamp_ms}-${r.pid}`"
       />
     </n-card>
+
+    <!-- Cleaning Effectiveness & 15s Working Set Rebound Tracker -->
+    <n-card size="small" :title="t.memory.effectivenessTitle">
+      <template #header-extra>
+        <n-button size="tiny" @click="refreshData">{{ t.processes.refresh }}</n-button>
+      </template>
+      <n-data-table
+        size="small"
+        :columns="effectivenessColumns"
+        :data="effectivenessList"
+        :row-key="(r: MemoryCleanEffectiveness) => r.id"
+        :pagination="{ pageSize: 10 }"
+      />
+    </n-card>
   </div>
 </template>
 
@@ -239,6 +268,8 @@ import {
   type AdvancedMemoryCapabilities,
   type AutoMemoryCleanSettings,
   type BulkWorkingSetCleanResult,
+  type CleanEffectivenessVerdict,
+  type MemoryCleanEffectiveness,
   type MemoryHistoryPoint,
   type WorkingSetCleanResult,
 } from '@/types/api';
@@ -286,6 +317,7 @@ const bulkResult = ref<BulkWorkingSetCleanResult | null>(null);
 const savingAuto = ref(false);
 const lastResult = ref<WorkingSetCleanResult | null>(null);
 const cleanHistory = ref<WorkingSetCleanResult[]>([]);
+const effectivenessList = ref<MemoryCleanEffectiveness[]>([]);
 const advCaps = ref<AdvancedMemoryCapabilities | null>(null);
 
 const autoForm = ref<AutoMemoryCleanSettings>(clonePlain(appStore.config.auto_memory_clean));
@@ -354,13 +386,74 @@ const historyColumns = computed<DataTableColumns<WorkingSetCleanResult>>(() => [
   },
 ]);
 
+function verdictTag(v: CleanEffectivenessVerdict) {
+  switch (v) {
+    case 'effective':
+      return h(NTag, { size: 'tiny', type: 'success' }, () => t.value.memory.verdictEffective);
+    case 'partial_rebound':
+      return h(NTag, { size: 'tiny', type: 'warning' }, () => t.value.memory.verdictPartial);
+    case 'high_rebound':
+      return h(NTag, { size: 'tiny', type: 'error' }, () => t.value.memory.verdictHigh);
+    case 'process_exited':
+      return h(NTag, { size: 'tiny', bordered: false }, () => t.value.memory.verdictExited);
+    default:
+      return h(NTag, { size: 'tiny', type: 'info' }, () => t.value.memory.verdictPending);
+  }
+}
+
+const effectivenessColumns = computed<DataTableColumns<MemoryCleanEffectiveness>>(() => [
+  {
+    title: t.value.memory.colTime,
+    key: 'cleaned_at_ms',
+    width: 160,
+    render: (r) => formatTimestamp(r.cleaned_at_ms),
+  },
+  {
+    title: t.value.memory.colProcess,
+    key: 'process_name',
+    render: (r) => `${r.process_name} (${r.pid})`,
+  },
+  {
+    title: t.value.memory.effColImmediate,
+    key: 'immediate_reclaimed_bytes',
+    className: 'tabular-nums',
+    render: (r) => formatBytes(r.immediate_reclaimed_bytes),
+  },
+  {
+    title: t.value.memory.effColFollowup,
+    key: 'followup_ws_bytes',
+    className: 'tabular-nums',
+    render: (r) => (r.followup_ws_bytes !== null ? formatBytes(r.followup_ws_bytes) : '-'),
+  },
+  {
+    title: t.value.memory.effColRebound,
+    key: 'rebound_pct',
+    className: 'tabular-nums',
+    render: (r) => (r.rebound_pct !== null ? `${r.rebound_pct.toFixed(1)}%` : '-'),
+  },
+  {
+    title: t.value.memory.effColNet,
+    key: 'net_retained_bytes',
+    className: 'tabular-nums',
+    render: (r) => (r.net_retained_bytes !== null ? formatBytes(r.net_retained_bytes) : '-'),
+  },
+  {
+    title: t.value.memory.effColVerdict,
+    key: 'verdict',
+    width: 135,
+    render: (r) => verdictTag(r.verdict),
+  },
+]);
+
 async function refreshData() {
   if (!isTauriRuntime()) return;
-  const [hist, caps] = await Promise.all([
+  const [hist, eff, caps] = await Promise.all([
     backend.getMemoryCleanHistory(),
+    backend.getMemoryCleanEffectiveness(),
     backend.getAdvancedMemoryCapabilities(),
   ]);
   cleanHistory.value = [...hist].reverse();
+  effectivenessList.value = eff;
   advCaps.value = caps;
 }
 

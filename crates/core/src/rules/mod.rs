@@ -190,6 +190,11 @@ pub fn detect_rule_conflicts(rules: &[ProcessRule]) -> Vec<RuleConflict> {
                 && ca != cb {
                     reasons.push("conflicting CPU Sets assignments".to_string());
                 }
+            if let (Some(ea), Some(eb)) = (a.efficiency_mode, b.efficiency_mode)
+                && ea != eb
+            {
+                reasons.push("conflicting EcoQoS efficiency mode settings".to_string());
+            }
 
             if !reasons.is_empty() {
                 conflicts.push(RuleConflict {
@@ -313,6 +318,7 @@ mod tests {
             thread_count: 8,
             handle_count: 240,
             priority: Some(PriorityClass::Normal),
+            efficiency_mode: Some(false),
             cpu_sets: vec![],
             affinity_mask: Some(0xFF),
             username: Some("USER".into()),

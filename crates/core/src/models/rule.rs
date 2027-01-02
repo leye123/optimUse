@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::models::performance::PerformanceProfile;
 use crate::models::process::PriorityClass;
 
 /// How a rule identifies matching target processes.
@@ -49,6 +50,9 @@ pub struct ProcessRule {
     pub matching_mode: MatchingMode,
     pub priority: Option<PriorityClass>,
     pub cpu_sets: Option<Vec<u32>>,
+    /// Optional Windows 10/11 EcoQoS Efficiency Mode toggle applied by this rule.
+    #[serde(default)]
+    pub efficiency_mode: Option<bool>,
     pub memory_cleaning_enabled: bool,
     pub power_plan_guid: Option<String>,
     pub restore_on_exit: bool,
@@ -72,6 +76,7 @@ impl ProcessRule {
             matching_mode: MatchingMode::ExactName,
             priority: None,
             cpu_sets: None,
+            efficiency_mode: None,
             memory_cleaning_enabled: false,
             power_plan_guid: None,
             restore_on_exit: false,
@@ -177,4 +182,28 @@ pub struct WatchdogAlertEvent {
     pub action_result: String,
     pub success: bool,
     pub timestamp_ms: i64,
+}
+
+/// Portable JSON bundle for selective export/import of process rules, Watchdog rules,
+/// and custom performance profiles (separate from full database backup).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RulesProfilesBundle {
+    pub version: u32,
+    pub exported_at_ms: i64,
+    #[serde(default)]
+    pub rules: Vec<ProcessRule>,
+    #[serde(default)]
+    pub watchdog_rules: Vec<WatchdogRule>,
+    #[serde(default)]
+    pub performance_profiles: Vec<PerformanceProfile>,
+}
+
+/// Validation & import summary returned by `ImportRulesBundle`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BundleImportSummary {
+    pub imported_rules: usize,
+    pub imported_watchdogs: usize,
+    pub imported_profiles: usize,
+    pub skipped_count: usize,
+    pub warnings: Vec<String>,
 }

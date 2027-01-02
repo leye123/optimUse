@@ -357,6 +357,22 @@
                 <div style="font-size: 11px; margin-top: 4px; word-break: break-all" class="tabular-nums">
                   SHA-256: {{ appStore.downloadedUpdate.sha256 }}
                 </div>
+                <div v-if="appStore.downloadedUpdate.authenticode_status" style="margin-top: 4px">
+                  <n-tag
+                    size="tiny"
+                    :type="
+                      appStore.downloadedUpdate.authenticode_status === 'verified'
+                        ? 'success'
+                        : 'info'
+                    "
+                  >
+                    {{
+                      appStore.downloadedUpdate.authenticode_status === 'verified'
+                        ? t.settings.updateAuthVerified
+                        : t.settings.updateAuthUnsigned
+                    }}
+                  </n-tag>
+                </div>
                 <div style="font-size: 11px; margin-top: 2px; opacity: 0.85">
                   {{ t.settings.updateTargetDir }}:
                   {{

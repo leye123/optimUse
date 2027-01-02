@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use optimizer_common::{OptimizerError, Result};
-use optimizer_core::{PriorityClass, ProcessInfo};
+use optimizer_core::{OperationLogEntry, PriorityClass, ProcessInfo};
 use optimizer_ipc::{is_trusted_desktop_client, ClientIdentity, IpcCommand, IpcRequest};
 
 /// Fine-grained authorization tier granted to an IPC request.
@@ -58,6 +58,7 @@ pub fn extract_target_pid(req: &IpcRequest) -> Option<u32> {
     match req.command {
         IpcCommand::SetProcessPriority
         | IpcCommand::SetProcessCpuSets
+        | IpcCommand::SetProcessEfficiencyMode
         | IpcCommand::RestoreProcessOriginal
         | IpcCommand::TerminateProcess
         | IpcCommand::SuspendProcess
@@ -86,6 +87,7 @@ pub fn authorize_command(
         | IpcCommand::GetMemoryInfo
         | IpcCommand::GetMemoryHistory
         | IpcCommand::GetMemoryCleanHistory
+        | IpcCommand::GetMemoryCleanEffectiveness
         | IpcCommand::GetAdvancedMemoryCapabilities
         | IpcCommand::GetProcessList
         | IpcCommand::GetProcessDetail
@@ -95,11 +97,11 @@ pub fn authorize_command(
         | IpcCommand::ListWatchdogRules
         | IpcCommand::GetWatchdogAlerts
         | IpcCommand::ListPerformanceProfiles
+        | IpcCommand::ExportRulesBundle
         | IpcCommand::ListPowerPlans
         | IpcCommand::GetOperationLogs
         | IpcCommand::ExportLogsCsv
-        | IpcCommand::GetAppConfig
-        | IpcCommand::ExportDataJson => Ok(PermissionLevel::ReadOnly),
+        | IpcCommand::GetAppConfig => Ok(PermissionLevel::ReadOnly),
 
         // 2. Interactive session foreground window focus report (Session 0 protection)
         IpcCommand::ReportForegroundPid => {
@@ -114,9 +116,17 @@ pub fn authorize_command(
                 && !client.is_elevated
                 && !is_trusted_desktop_client(client, policy.service_exe_dir.as_deref())
             {
+                let client_exe = client.exe_path.as_deref().unwrap_or("<unknown>");
+                let expected_dir = policy
+                    .service_exe_dir
+                    .as_ref()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_else(|| "<service_dir>".to_string());
                 return Err(OptimizerError::AccessDenied {
                     target: "foreground_pid".to_string(),
-                    detail: "Foreground PID reports are restricted to the trusted SystemOptimizer.exe desktop client".to_string(),
+                    detail: format!(
+                        "Foreground PID reports are restricted to the trusted SystemOptimizer.exe co-located with the service (client='{client_exe}', expected_dir='{expected_dir}')"
+                    ),
                 });
             }
             Ok(PermissionLevel::ForegroundReport)
@@ -126,6 +136,7 @@ pub fn authorize_command(
         //    standard user strictly restricted to same-SID, same-session, non-elevated targets.
         IpcCommand::SetProcessPriority
         | IpcCommand::SetProcessCpuSets
+        | IpcCommand::SetProcessEfficiencyMode
         | IpcCommand::RestoreProcessOriginal
         | IpcCommand::TerminateProcess
         | IpcCommand::SuspendProcess
@@ -190,9 +201,12 @@ pub fn authorize_command(
         | IpcCommand::UpsertPerformanceProfile
         | IpcCommand::DeletePerformanceProfile
         | IpcCommand::ActivatePerformanceMode
+        | IpcCommand::ImportRulesBundle
         | IpcCommand::SetActivePowerPlan
+        | IpcCommand::ClearOperationLogs
         | IpcCommand::UpdateAppConfig
-        | IpcCommand::PurgeOldData => {
+        | IpcCommand::PurgeOldData
+        | IpcCommand::ExportDataJson => {
             if client.is_elevated {
                 Ok(PermissionLevel::SystemAdministration)
             } else {
@@ -226,6 +240,53 @@ pub fn is_process_owned_non_elevated_by_client(
         }
         _ => false,
     }
+}
+
+/// Redacts sensitive per-user fields (`exe_path`, `username`, `user_sid`) for processes belonging
+/// to *other* interactive user sessions when queried by a non-elevated client, preventing
+/// cross-user privacy disclosure via the `LocalSystem` service on multi-user systems.
+pub fn redact_process_for_client(client: &ClientIdentity, proc_info: &mut ProcessInfo) {
+    if client.is_elevated {
+        return;
+    }
+    let is_other_interactive_session = proc_info
+        .session_id
+        .is_some_and(|s| s != 0 && s != client.session_id);
+    if is_other_interactive_session {
+        proc_info.exe_path = None;
+        proc_info.username = None;
+        proc_info.user_sid = None;
+    }
+}
+
+/// Filters `operation_logs` for non-elevated clients so they see service automation logs and their
+/// own IPC/GUI actions, without leaking interactive actions performed by other logged-in users.
+pub fn is_operation_log_visible_to_client(
+    client: &ClientIdentity,
+    log: &OperationLogEntry,
+) -> bool {
+    if client.is_elevated {
+        return true;
+    }
+    let actor = log.actor.as_str();
+    let user_prefix = if let Some(rest) = actor.strip_prefix("ipc:") {
+        Some(rest)
+    } else {
+        actor.strip_prefix("gui:")
+    };
+    let Some(rest) = user_prefix else {
+        // System/service automation logs ("service", "rule_engine", "auto_memory", etc.) are shared status.
+        return true;
+    };
+    // Match caller's own username prefix (e.g. `ipc:HOST\alice(pid:1234)`).
+    if let Some(caller_user) = client.username.as_deref()
+        && !caller_user.is_empty()
+        && rest.to_ascii_lowercase().starts_with(&caller_user.to_ascii_lowercase())
+    {
+        return true;
+    }
+    // Match exact caller PID fallback (`ipc:pid:<pid>`).
+    rest == format!("pid:{}", client.pid)
 }
 
 /// Filters candidate processes for bulk operations according to the granted `PermissionLevel`.
@@ -281,6 +342,7 @@ mod tests {
             thread_count: 4,
             handle_count: 50,
             priority: Some(PriorityClass::Normal),
+            efficiency_mode: Some(false),
             cpu_sets: vec![],
             affinity_mask: None,
             username: Some("HOST\\alice".into()),
@@ -340,8 +402,10 @@ mod tests {
             IpcCommand::UpsertWatchdogRule,
             IpcCommand::ActivatePerformanceMode,
             IpcCommand::SetActivePowerPlan,
+            IpcCommand::ClearOperationLogs,
             IpcCommand::UpdateAppConfig,
             IpcCommand::PurgeOldData,
+            IpcCommand::ExportDataJson,
         ] {
             let req = IpcRequest::new(cmd, json!({}));
             assert!(
@@ -353,6 +417,42 @@ mod tests {
                 PermissionLevel::SystemAdministration
             );
         }
+    }
+
+    #[test]
+    fn non_elevated_cross_user_processes_and_logs_are_redacted() {
+        let std_client = mk_client(false, "S-1-5-21-1000-1001", 1, None);
+        let admin_client = mk_client(true, "S-1-5-21-1000-500", 1, None);
+
+        let mut other_session_proc = mk_proc(200, Some("S-1-5-21-1000-2002"), Some(2), Some(false));
+        other_session_proc.exe_path = Some("C:\\Users\\bob\\secret.exe".into());
+        other_session_proc.username = Some("HOST\\bob".into());
+
+        // Elevated admin sees full metadata
+        let mut admin_copy = other_session_proc.clone();
+        redact_process_for_client(&admin_client, &mut admin_copy);
+        assert!(admin_copy.exe_path.is_some());
+
+        // Standard user in Session 1 cannot see Session 2 user's exe_path/username/user_sid
+        redact_process_for_client(&std_client, &mut other_session_proc);
+        assert!(other_session_proc.exe_path.is_none());
+        assert!(other_session_proc.username.is_none());
+        assert!(other_session_proc.user_sid.is_none());
+
+        // Own session process stays intact
+        let mut own_proc = mk_proc(201, Some("S-1-5-21-1000-1001"), Some(1), Some(false));
+        own_proc.exe_path = Some("C:\\Users\\alice\\app.exe".into());
+        redact_process_for_client(&std_client, &mut own_proc);
+        assert!(own_proc.exe_path.is_some());
+
+        // Operation log visibility: service logs & own logs visible; other user's ipc logs hidden
+        let sys_log = OperationLogEntry::new("rule", "rule_apply_priority", "rule_engine");
+        let own_log = OperationLogEntry::new("process", "set_priority", "ipc:HOST\\alice(pid:5000)");
+        let other_log = OperationLogEntry::new("process", "set_priority", "ipc:HOST\\bob(pid:7000)");
+        assert!(is_operation_log_visible_to_client(&std_client, &sys_log));
+        assert!(is_operation_log_visible_to_client(&std_client, &own_log));
+        assert!(!is_operation_log_visible_to_client(&std_client, &other_log));
+        assert!(is_operation_log_visible_to_client(&admin_client, &other_log));
     }
 
     #[test]

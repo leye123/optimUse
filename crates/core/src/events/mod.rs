@@ -11,7 +11,7 @@ use crate::models::{
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum SystemEvent {
     /// Periodic unified system metrics snapshot.
-    SystemSnapshot(SystemSnapshot),
+    SystemSnapshot(Box<SystemSnapshot>),
     /// Incremental process table delta update.
     ProcessDelta(ProcessDeltaUpdate),
     /// Working set memory cleanup completion record.

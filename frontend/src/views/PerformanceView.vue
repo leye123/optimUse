@@ -131,7 +131,7 @@
 
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from 'vue';
-import { NButton, NTag, useMessage, type DataTableColumns } from 'naive-ui';
+import { NButton, NTag, useDialog, useMessage, type DataTableColumns } from 'naive-ui';
 import CpuSetsPicker from '@/components/CpuSetsPicker.vue';
 import { backend, isTauriRuntime } from '@/services/backend';
 import { useAppStore } from '@/stores/app';
@@ -148,6 +148,7 @@ import {
 const appStore = useAppStore();
 const monitorStore = useMonitorStore();
 const message = useMessage();
+const dialog = useDialog();
 const { t, locale } = useI18n();
 
 const profiles = ref<PerformanceProfile[]>([]);
@@ -260,9 +261,22 @@ async function saveProfile() {
 }
 
 async function deleteProfile(id: string) {
-  await backend.deletePerformanceProfile(id);
-  message.success(t.value.performance.msgProfileDeleted);
-  await loadData();
+  const target = profiles.value.find((p) => p.id === id);
+  dialog.warning({
+    title: t.value.common.delete,
+    content: `${t.value.common.delete}: ${target?.name ?? id}?`,
+    positiveText: t.value.common.delete,
+    negativeText: t.value.common.cancel,
+    onPositiveClick: async () => {
+      try {
+        await backend.deletePerformanceProfile(id);
+        message.success(t.value.performance.msgProfileDeleted);
+        await loadData();
+      } catch (err) {
+        message.error(String(err));
+      }
+    },
+  });
 }
 
 async function activateMode(id: string) {

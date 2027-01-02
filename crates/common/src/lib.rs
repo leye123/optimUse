@@ -15,7 +15,9 @@ pub use config::{
     DynamicSchedulerSettings, ProcessTablePreferences, UpdateSettings, DEFAULT_UPDATE_GITHUB_REPO,
 };
 pub use error::{OptimizerError, Result};
-pub use logging::{init_logging, LogGuard};
+pub use logging::{
+    cleanup_old_log_files, init_logging, install_panic_hook, update_log_level, LogGuard,
+};
 pub use paths::AppPaths;
 pub use protection::{
     is_critical_pid, is_protected_process_name, validate_process_action, ProcessActionKind,

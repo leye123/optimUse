@@ -44,8 +44,18 @@ pub struct SystemMemoryInfo {
     pub kernel_nonpaged_bytes: u64,
     /// OS memory page size (typically 4096 bytes).
     pub page_size_bytes: u64,
-    /// Standby list size — `None` unless obtained from a supported, documented source.
+    /// Standby list total size (Core + Normal + Reserve) from documented Windows PDH counters.
     pub standby_bytes: Option<u64>,
+    #[serde(default)]
+    pub standby_core_bytes: Option<u64>,
+    #[serde(default)]
+    pub standby_normal_bytes: Option<u64>,
+    #[serde(default)]
+    pub standby_reserve_bytes: Option<u64>,
+    #[serde(default)]
+    pub modified_page_list_bytes: Option<u64>,
+    #[serde(default)]
+    pub free_and_zero_bytes: Option<u64>,
     /// UTC timestamp in milliseconds.
     pub timestamp_ms: i64,
 }
@@ -130,6 +140,37 @@ pub struct BulkWorkingSetCleanResult {
     pub timestamp_ms: i64,
     pub notice: String,
     pub top_reclaimed: Vec<WorkingSetCleanResult>,
+}
+
+/// Follow-up assessment verdict measured ~15s after `EmptyWorkingSet` to evaluate whether
+/// trimmed working set pages stayed reclaimed or immediately rebounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanEffectivenessVerdict {
+    Pending,
+    Effective,
+    PartialRebound,
+    HighRebound,
+    ProcessExited,
+}
+
+/// Effectiveness & rebound measurement for a working set cleaning event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryCleanEffectiveness {
+    pub id: String,
+    pub pid: u32,
+    pub process_name: String,
+    pub automatic: bool,
+    pub cleaned_at_ms: i64,
+    pub before_ws_bytes: u64,
+    pub after_ws_bytes: u64,
+    pub immediate_reclaimed_bytes: i64,
+    pub followup_ws_bytes: Option<u64>,
+    pub rebound_bytes: Option<i64>,
+    pub rebound_pct: Option<f32>,
+    pub net_retained_bytes: Option<i64>,
+    pub evaluated_at_ms: Option<i64>,
+    pub verdict: CleanEffectivenessVerdict,
 }
 
 /// Historical system memory point for charts and SQLite persistence.

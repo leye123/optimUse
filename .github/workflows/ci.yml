@@ -87,3 +87,76 @@ jobs:
         shell: pwsh
         run: |
           Get-Item target\release\SystemOptimizer.exe, target\release\SystemOptimizerService.exe | Format-Table Name, Length
+
+      - name: Upload Windows x64 Release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-release-bins
+          path: |
+            target/release/SystemOptimizer.exe
+            target/release/SystemOptimizerService.exe
+          retention-days: 1
+
+  installer-e2e:
+    name: NSIS Installer Build & Silent Install / Upgrade / Uninstall E2E
+    needs: rust-windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Release binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-release-bins
+          path: target/release
+
+      - name: Ensure NSIS makensis is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
+            choco install nsis -y --no-progress
+          }
+
+      - name: Build Windows x64 NSIS Setup installer
+        shell: pwsh
+        run: |
+          .\installer\build-installer.ps1
+
+      - name: Test Silent Install, Service Running, In-Place Upgrade, and Silent Uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-ChildItem target\installer\*-x64-Setup.exe | Select-Object -First 1
+          if (-not $setup) { throw 'Setup executable not found' }
+          $installDir = 'C:\RsoCiTest'
+
+          Write-Host "1. Silent install to $installDir ..."
+          $p1 = Start-Process -FilePath $setup.FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "Silent install failed with code $($p1.ExitCode)" }
+
+          foreach ($f in @('SystemOptimizer.exe', 'SystemOptimizerService.exe', 'Uninstall.exe')) {
+            if (-not (Test-Path (Join-Path $installDir $f))) { throw "Missing installed file: $f" }
+          }
+          $svc = Get-Service -Name 'RustSystemOptimizerService' -ErrorAction Stop
+          if ($svc.Status -ne 'Running') { throw "Service not running after install: $($svc.Status)" }
+
+          Write-Host "2. Silent in-place upgrade to $installDir ..."
+          $p2 = Start-Process -FilePath $setup.FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "Silent upgrade failed with code $($p2.ExitCode)" }
+          $svc2 = Get-Service -Name 'RustSystemOptimizerService' -ErrorAction Stop
+          if ($svc2.Status -ne 'Running') { throw "Service not running after upgrade: $($svc2.Status)" }
+
+          Write-Host "3. Silent uninstall from $installDir ..."
+          $uninst = Join-Path $installDir 'Uninstall.exe'
+          $p3 = Start-Process -FilePath $uninst -ArgumentList '/S' -Wait -PassThru
+          if ($p3.ExitCode -ne 0) { throw "Silent uninstall failed with code $($p3.ExitCode)" }
+          Start-Sleep -Seconds 3
+
+          if (Get-Service -Name 'RustSystemOptimizerService' -ErrorAction SilentlyContinue) {
+            throw 'Service still registered in SCM after silent uninstall'
+          }
+          if (Test-Path (Join-Path $installDir 'SystemOptimizer.exe')) {
+            throw 'SystemOptimizer.exe still exists after silent uninstall'
+          }
+          Write-Host 'NSIS silent install -> upgrade -> uninstall E2E PASSED!'

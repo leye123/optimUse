@@ -355,9 +355,61 @@ mod tests {
         assert!(!plans.is_empty());
         assert!(plans.iter().any(|p| p.is_active));
 
-        // 6. Static info & uptime.
+        // 6. EcoQoS Efficiency Mode roundtrip on current process via public ProcessPowerThrottling.
+        if let Ok(orig_eco) = plat.get_efficiency_mode(me.identity) {
+            let enabled_verified = plat
+                .set_efficiency_mode(me.identity, true)
+                .expect("enable EcoQoS on self");
+            assert!(enabled_verified);
+            let restored_eco = plat
+                .set_efficiency_mode(me.identity, orig_eco)
+                .expect("restore EcoQoS on self");
+            assert_eq!(restored_eco, orig_eco);
+        }
+
+        // 7. Static info & uptime.
         let info = plat.query_static_info().expect("query_static_info");
         assert!(info.logical_processor_count >= 1);
         assert!(plat.system_uptime_secs() > 0);
+    }
+
+    #[test]
+    fn soak_enumeration_and_memory_no_handle_leak() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
+        let plat = WindowsPlatform::new();
+
+        // Warm-up passes initialize one-time caches & PDH query handle.
+        for _ in 0..3 {
+            let _ = plat.enumerate_processes().expect("warmup enum");
+            let _ = plat.query_system_memory().expect("warmup mem");
+            let _ = plat.query_cpu_sets().expect("warmup cpu sets");
+        }
+
+        let mut before_handles: u32 = 0;
+        // SAFETY: Valid pseudo-handle `GetCurrentProcess()` and stack output pointer.
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut before_handles) }
+            .expect("GetProcessHandleCount before");
+
+        for _ in 0..25 {
+            let procs = plat.enumerate_processes().expect("soak enum");
+            assert!(!procs.is_empty());
+            let mem = plat.query_system_memory().expect("soak mem");
+            assert!(mem.total_physical_bytes > 0);
+            let _ = plat.query_cpu_sets().expect("soak cpu sets");
+        }
+
+        let mut after_handles: u32 = 0;
+        // SAFETY: Valid pseudo-handle `GetCurrentProcess()` and stack output pointer.
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut after_handles) }
+            .expect("GetProcessHandleCount after");
+
+        // Each pass opens hundreds of process & token handles; zero RAII leaks means handle count
+        // remains flat (allowing tiny +/-16 OS threadpool/runtime jitter across 25 passes).
+        let delta = after_handles.saturating_sub(before_handles);
+        assert!(
+            delta <= 16,
+            "Possible Windows HANDLE leak across 25 soak cycles: before={before_handles}, after={after_handles} (delta={delta})"
+        );
     }
 }

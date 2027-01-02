@@ -24,9 +24,23 @@ use crate::tray_icon::{format_tray_tooltip, render_ram_badge_icon};
 
 /// Launches the Tauri 2 desktop application (`SystemOptimizer.exe`).
 pub fn run() {
-    // When relaunched with UAC elevation (`--wait-prev`), wait briefly for the previous
-    // unprivileged instance to release its single-instance lock cleanly.
-    if std::env::args().any(|a| a == "--wait-prev") {
+    // When launched by the elevated NSIS silent updater (`--deelevate-relaunch`), transparently
+    // drop back to the interactive desktop Explorer user token BEFORE touching AppData or locks.
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|a| a == "--deelevate-relaunch") {
+        let forwarded: Vec<String> = raw_args
+            .iter()
+            .filter(|a| a.as_str() != "--deelevate-relaunch")
+            .cloned()
+            .collect();
+        if let Ok(true) = service_ctl::try_relaunch_self_deelevated(&forwarded) {
+            std::process::exit(0);
+        }
+    }
+
+    // When relaunched with UAC elevation or after an update (`--wait-prev`), wait briefly for
+    // the previous instance to release its single-instance lock cleanly.
+    if raw_args.iter().any(|a| a == "--wait-prev") {
         std::thread::sleep(Duration::from_millis(650));
     }
 
@@ -34,6 +48,20 @@ pub fn run() {
     let _ = paths.ensure_dirs();
     let initial_cfg = AppConfig::load_from_file(&paths.config_file).unwrap_or_default();
     let _log_guard = init_logging("desktop", &paths.log_dir, &initial_cfg.log_level).ok();
+    optimizer_common::install_panic_hook("desktop");
+
+    // Self-heal stale HKCU autostart path when running an installed copy (outside Cargo target/).
+    if initial_cfg.start_with_windows
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
+        let is_cargo_target =
+            dir_lower.ends_with(r"\target\release") || dir_lower.ends_with(r"\target\debug");
+        if !is_cargo_target {
+            let _ = autostart::set_user_autostart(true);
+        }
+    }
 
     let app_state = match AppState::initialize(paths) {
         Ok(s) => Arc::new(s),
@@ -45,18 +73,25 @@ pub fn run() {
     };
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let wake_ui_loop = Arc::new(tokio::sync::Notify::new());
+    let wake_on_single_instance = Arc::clone(&wake_ui_loop);
+    let wake_on_menu_show = Arc::clone(&wake_ui_loop);
+    let wake_on_tray_click = Arc::clone(&wake_ui_loop);
+    let wake_for_bg = Arc::clone(&wake_ui_loop);
+
     let state_for_setup = Arc::clone(&app_state);
     let state_for_menu = Arc::clone(&app_state);
     let state_for_close = Arc::clone(&app_state);
     let state_for_exit = Arc::clone(&app_state);
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(move |app, _args, _cwd| {
             // Focus and restore existing window instead of opening a duplicate instance.
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
                 let _ = win.unminimize();
                 let _ = win.set_focus();
+                wake_on_single_instance.notify_one();
             }
         }))
         .manage(app_state)
@@ -158,6 +193,7 @@ pub fn run() {
                                 let _ = win.show();
                                 let _ = win.unminimize();
                                 let _ = win.set_focus();
+                                wake_on_menu_show.notify_one();
                             }
                         }
                         "clean_memory" => {
@@ -207,7 +243,7 @@ pub fn run() {
                         _ => {}
                     }
                 })
-                .on_tray_icon_event(|tray, event| {
+                .on_tray_icon_event(move |tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
@@ -217,6 +253,7 @@ pub fn run() {
                             let _ = win.show();
                             let _ = win.unminimize();
                             let _ = win.set_focus();
+                            wake_on_tray_click.notify_one();
                         }
                 });
 
@@ -258,8 +295,16 @@ pub fn run() {
                             cfg.rules_auto_apply,
                         )
                     };
-                    tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {}
+                        _ = wake_for_bg.notified() => {}
+                    }
                     tick_count += 1;
+
+                    let window_visible = app_handle
+                        .get_webview_window("main")
+                        .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+                        .unwrap_or(false);
 
                     // Periodically re-probe background Windows service every ~10 ticks when disconnected.
                     if !state_bg.is_service_connected() && tick_count.is_multiple_of(10)
@@ -280,9 +325,11 @@ pub fn run() {
                     }
 
                     let flush_db = tick_count.is_multiple_of(10);
-                    let (snap_opt, delta_opt) = state_bg.collect_live_tick(flush_db).await;
+                    let (snap_opt, delta_opt) = state_bg
+                        .collect_live_tick_with_visibility(flush_db, window_visible)
+                        .await;
                     if let Some(snap) = snap_opt {
-                        // Update tray dynamic RAM% badge icon & tooltip.
+                        // Always keep tray dynamic RAM% badge icon & tooltip fresh, even when hidden.
                         let ram_rounded = snap.memory.memory_load_pct.round().clamp(0.0, 99.0) as u8;
                         if last_tray_ram_pct != Some(ram_rounded) {
                             let _ = tray_handle.set_icon(Some(render_ram_badge_icon(ram_rounded)));
@@ -301,12 +348,17 @@ pub fn run() {
                         let _ = toggle_rules_handle
                             .set_text(tray_rules_label(is_zh, rules_auto_apply));
 
-                        let _ = app_handle.emit("system-snapshot", snap);
-                    }
-                    if let Some(delta) = delta_opt
-                        && (!delta.updated.is_empty() || !delta.removed.is_empty() || delta.full_sync) {
-                            let _ = app_handle.emit("process-delta", delta);
+                        // Only push UI events into WebView2 when the window is actually visible.
+                        if window_visible {
+                            let _ = app_handle.emit("system-snapshot", snap);
                         }
+                    }
+                    if window_visible
+                        && let Some(delta) = delta_opt
+                        && (!delta.updated.is_empty() || !delta.removed.is_empty() || delta.full_sync)
+                    {
+                        let _ = app_handle.emit("process-delta", delta);
+                    }
 
                     // Emit any newly triggered Watchdog alerts to desktop UI.
                     if tick_count.is_multiple_of(2)
@@ -347,6 +399,7 @@ pub fn run() {
             commands::get_process_detail,
             commands::set_process_priority,
             commands::set_process_cpu_sets,
+            commands::set_process_efficiency_mode,
             commands::restore_process_original,
             commands::terminate_process,
             commands::suspend_process,
@@ -355,6 +408,7 @@ pub fn run() {
             commands::get_memory_info,
             commands::get_memory_history,
             commands::get_memory_clean_history,
+            commands::get_memory_clean_effectiveness,
             commands::get_advanced_memory_capabilities,
             commands::clean_process_working_set,
             commands::clean_all_user_working_sets,
@@ -374,11 +428,14 @@ pub fn run() {
             commands::list_power_plans,
             commands::set_active_power_plan,
             commands::get_operation_logs,
+            commands::clear_operation_logs,
             commands::export_logs_csv,
             commands::get_app_config,
             commands::update_app_config,
             commands::purge_old_data,
             commands::export_data_json,
+            commands::export_rules_bundle,
+            commands::import_rules_bundle,
             commands::get_app_version,
             commands::check_for_updates,
             commands::download_update,

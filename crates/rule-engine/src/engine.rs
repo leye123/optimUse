@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use optimizer_common::DynamicSchedulerSettings;
 use optimizer_core::{
-    detect_rule_conflicts, find_matching_rules, DynamicCpuScheduler, DynamicSchedulerSnapshot,
-    MemoryPlatform, MetricStatus, OperationLogEntry, PowerPlatform, PriorityClass, ProcessIdentity,
-    ProcessInfo, ProcessPlatform, ProcessRule, RuleConflict, SavedProcessState, SchedulerAction,
-    SchedulerProcessSample,
+    cpu_sets_equal, detect_rule_conflicts, find_matching_rules, DynamicCpuScheduler,
+    DynamicSchedulerSnapshot, MemoryPlatform, MetricStatus, OperationLogEntry, PowerPlatform,
+    PriorityClass, ProcessIdentity, ProcessInfo, ProcessPlatform, ProcessRule, RuleConflict,
+    RulePowerOverrideSnapshot, SavedProcessState, SchedulerAction, SchedulerProcessSample,
 };
 use optimizer_memory::MemoryManager;
 use optimizer_process::ProcessManager;
@@ -28,6 +28,8 @@ struct AppliedRuleRecord {
     applied_priority: Option<PriorityClass>,
     original_cpu_sets: Option<Vec<u32>>,
     applied_cpu_sets: Option<Vec<u32>>,
+    original_efficiency_mode: Option<bool>,
+    applied_efficiency_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +79,29 @@ impl RuleEngine {
         }
     }
 
+    /// Rehydrates a persisted rule power-plan override after a service restart so that if the
+    /// triggering process already exited, the original Windows power plan is restored cleanly.
+    pub fn restore_persisted_power_override(&self, snapshot: RulePowerOverrideSnapshot) {
+        self.inner.lock().active_power_override = Some(ActivePowerOverride {
+            rule_id: snapshot.rule_id,
+            previous_plan_guid: snapshot.previous_plan_guid,
+            trigger_identity: snapshot.trigger_identity,
+        });
+    }
+
+    /// Returns the currently active rule power-plan override snapshot for crash-safe persistence.
+    pub fn power_override_snapshot(&self) -> Option<RulePowerOverrideSnapshot> {
+        self.inner
+            .lock()
+            .active_power_override
+            .as_ref()
+            .map(|ov| RulePowerOverrideSnapshot {
+                rule_id: ov.rule_id.clone(),
+                previous_plan_guid: ov.previous_plan_guid.clone(),
+                trigger_identity: ov.trigger_identity,
+            })
+    }
+
     /// Replaces active ruleset; for any rule disabled or removed, restores processes ONLY if
     /// their current OS priority / CPU Sets still match what that rule applied (Section 4.2).
     pub fn sync_rules<P: ProcessPlatform>(
@@ -122,9 +147,17 @@ impl RuleEngine {
             if let (Some(orig_sets), Some(applied_sets)) =
                 (&rec.original_cpu_sets, &rec.applied_cpu_sets)
                 && let Ok(curr) = platform.get_cpu_affinity(rec.identity)
-                    && curr.cpu_set_ids == *applied_sets
+                    && cpu_sets_equal(&curr.cpu_set_ids, applied_sets)
                         && let Ok(verified) = platform.set_cpu_sets(rec.identity, orig_sets) {
                             restored_fields.push(format!("cpu_sets->{:?}", verified.cpu_set_ids));
+                        }
+
+            if let (Some(orig_eco), Some(applied_eco)) =
+                (rec.original_efficiency_mode, rec.applied_efficiency_mode)
+                && let Ok(curr) = platform.get_efficiency_mode(rec.identity)
+                    && curr == applied_eco
+                        && let Ok(verified) = platform.set_efficiency_mode(rec.identity, orig_eco) {
+                            restored_fields.push(format!("eco_qos->{verified}"));
                         }
 
             process_mgr.set_process_annotations(rec.identity, None, false);
@@ -281,6 +314,8 @@ impl RuleEngine {
                 let mut original_priority: Option<PriorityClass> = None;
                 let mut applied_cpu_sets: Option<Vec<u32>> = None;
                 let mut original_cpu_sets: Option<Vec<u32>> = None;
+                let mut applied_efficiency_mode: Option<bool> = None;
+                let mut original_efficiency_mode: Option<bool> = None;
                 let mut did_anything = false;
 
                 // Apply priority if configured and differs from current OS value.
@@ -319,9 +354,9 @@ impl RuleEngine {
                         }
                     }
 
-                // Apply CPU Sets if configured and differs from current OS value.
+                // Apply CPU Sets if configured and differs from current OS value (order-insensitive).
                 if let Some(target_sets) = &rule.cpu_sets
-                    && !target_sets.is_empty() && proc_info.cpu_sets != *target_sets {
+                    && !target_sets.is_empty() && !cpu_sets_equal(&proc_info.cpu_sets, target_sets) {
                         original_cpu_sets = Some(proc_info.cpu_sets.clone());
                         match process_mgr.set_cpu_sets(
                             proc_info.pid,
@@ -353,6 +388,42 @@ impl RuleEngine {
                             }
                         }
                     }
+
+                // Apply EcoQoS Efficiency Mode if configured and differs from current OS value.
+                if let Some(target_eco) = rule.efficiency_mode
+                    && proc_info.efficiency_mode != Some(target_eco)
+                {
+                    original_efficiency_mode = proc_info.efficiency_mode;
+                    match process_mgr.set_efficiency_mode(
+                        proc_info.pid,
+                        target_eco,
+                        &format!("rule:{}", rule.rule_id),
+                        "rule_engine",
+                    ) {
+                        Ok((verified, mut log, saved)) => {
+                            log.category = "rule".to_string();
+                            log.action = format!("rule_apply_efficiency_mode ({})", rule.rule_name);
+                            logs.push(log);
+                            if let Some(s) = saved {
+                                saved_states.push(s);
+                            }
+                            applied_efficiency_mode = Some(verified);
+                            did_anything = true;
+                        }
+                        Err(err) => {
+                            let mut log = OperationLogEntry::new(
+                                "rule",
+                                format!("rule_apply_efficiency_mode ({})", rule.rule_name),
+                                "rule_engine",
+                            );
+                            log.target_pid = Some(proc_info.pid);
+                            log.target_process = Some(proc_info.name.clone());
+                            log.success = false;
+                            log.error_message = Some(err.to_string());
+                            logs.push(log);
+                        }
+                    }
+                }
 
                 // Optional working set cleaning triggered by rule.
                 if rule.memory_cleaning_enabled {
@@ -424,6 +495,8 @@ impl RuleEngine {
                     applied_priority,
                     original_cpu_sets,
                     applied_cpu_sets,
+                    original_efficiency_mode,
+                    applied_efficiency_mode,
                 });
                 drop(g);
 
@@ -599,6 +672,7 @@ mod tests {
                 thread_count: 8,
                 handle_count: 100,
                 priority: prio,
+                efficiency_mode: Some(false),
                 cpu_sets: vec![],
                 affinity_mask: Some(0xFF),
                 username: Some("USER".into()),
@@ -627,6 +701,8 @@ mod tests {
                 legacy_mask: Some(0xFF),
                 system_mask: Some(0xFF),
                 uses_cpu_sets: true,
+                mode: optimizer_core::CpuAffinityMode::Unrestricted,
+                fallback_reason: None,
             })
         }
         fn set_cpu_sets(
@@ -639,6 +715,8 @@ mod tests {
                 legacy_mask: Some(0xFF),
                 system_mask: Some(0xFF),
                 uses_cpu_sets: true,
+                mode: optimizer_core::CpuAffinityMode::CpuSets,
+                fallback_reason: None,
             })
         }
         fn terminate_process(&self, _id: ProcessIdentity) -> optimizer_common::Result<()> {

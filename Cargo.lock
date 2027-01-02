@@ -2378,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "optimizer-common"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -2391,7 +2391,7 @@ dependencies = [
 
 [[package]]
 name = "optimizer-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "optimizer-common",
@@ -2404,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "optimizer-ipc"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "optimizer-common",
@@ -2420,18 +2420,19 @@ dependencies = [
 
 [[package]]
 name = "optimizer-memory"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "optimizer-common",
  "optimizer-core",
  "parking_lot",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
 name = "optimizer-monitor"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "optimizer-common",
@@ -2443,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "optimizer-process"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "optimizer-common",
@@ -2454,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "optimizer-rules"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "optimizer-common",
@@ -2468,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "optimizer-service"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2486,12 +2487,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
  "windows-service",
 ]
 
 [[package]]
 name = "optimizer-storage"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "optimizer-common",
@@ -2505,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "optimizer-windows"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "optimizer-common",
@@ -3445,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "system-optimizer-desktop"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3471,6 +3473,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
  "windows",
  "windows-service",
 ]

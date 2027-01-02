@@ -109,6 +109,21 @@ impl ForegroundTracker {
         self.record_report_with(client, reported_pid, Instant::now(), process_session_id)
     }
 
+    /// Clears the cached foreground PID if it belonged to `session_id` (e.g., on user lock/logoff/switch).
+    pub fn clear_for_session(&self, session_id: u32) -> bool {
+        let mut guard = self.inner.write();
+        if guard
+            .current
+            .as_ref()
+            .is_some_and(|e| e.session_id == session_id)
+        {
+            guard.current = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Returns the currently valid foreground PID if not expired under monotonic `Instant` TTL.
     pub fn effective_pid(&self) -> Option<u32> {
         self.effective_pid_at(Instant::now())
@@ -182,5 +197,15 @@ mod tests {
 
         // Expires strictly after 6s monotonic TTL
         assert_eq!(tracker.effective_pid_at(t0 + Duration::from_secs(7)), None);
+
+        // Clearing session 2 does NOT affect session 1; clearing session 1 clears immediately
+        let accepted2 = tracker
+            .record_report_with(&client, Some(1234), t0 + Duration::from_secs(8), |_| Some(1))
+            .expect("re-record");
+        assert!(accepted2);
+        assert!(!tracker.clear_for_session(2));
+        assert_eq!(tracker.effective_pid_at(t0 + Duration::from_secs(9)), Some(1234));
+        assert!(tracker.clear_for_session(1));
+        assert_eq!(tracker.effective_pid_at(t0 + Duration::from_secs(9)), None);
     }
 }

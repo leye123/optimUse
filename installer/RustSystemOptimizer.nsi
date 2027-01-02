@@ -218,6 +218,16 @@ Section "$(STR_SEC_CORE)" SecCore
   ; Default optional component markers (overwritten to 1 if their sections run).
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "InstallService" 0
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "InstallDesktopShortcut" 0
+
+  ; If autostart was previously enabled (including from an older folder or dev target\release path),
+  ; update HKCU Run so Windows launches the installed SystemOptimizer.exe co-located with the service.
+  ClearErrors
+  ReadRegStr $0 HKCU "${AUTOSTART_REG_KEY}" "${AUTOSTART_VALUE_NAME}"
+  ${IfNot} ${Errors}
+    ${If} $0 != ""
+      WriteRegStr HKCU "${AUTOSTART_REG_KEY}" "${AUTOSTART_VALUE_NAME}" '"$INSTDIR\${APP_EXE}" --minimized'
+    ${EndIf}
+  ${EndIf}
 SectionEnd
 
 ; ============================================================================
@@ -306,13 +316,21 @@ Function .onInit
 FunctionEnd
 
 ; Automatically relaunch the updated desktop GUI after silent in-app updates (/S /RELAUNCH).
+; Drops back to the interactive desktop user token via `--deelevate-relaunch` unless the caller
+; was already elevated (`/KEEP_ELEVATED`).
 Function .onInstSuccess
   IfSilent 0 done_relaunch
     ${GetParameters} $R0
     ClearErrors
     ${GetOptions} $R0 "/RELAUNCH" $R1
     IfErrors done_relaunch
-    Exec '"$INSTDIR\${APP_EXE}" --wait-prev'
+    ClearErrors
+    ${GetOptions} $R0 "/KEEP_ELEVATED" $R2
+    IfErrors relaunch_deelevated
+      Exec '"$INSTDIR\${APP_EXE}" --wait-prev'
+      Goto done_relaunch
+    relaunch_deelevated:
+      Exec '"$INSTDIR\${APP_EXE}" --deelevate-relaunch --wait-prev'
   done_relaunch:
 FunctionEnd
 

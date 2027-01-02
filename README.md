@@ -16,12 +16,12 @@
 - **双可执行架构（GUI + Windows Service）**：
   - `SystemOptimizer.exe`：基于 Tauri 2 + Vue 3 + Naive UI + ECharts 的现代桌面客户端，支持系统托盘与后台最小化。
   - `SystemOptimizerService.exe`：基于 `windows-service` 的独立 Windows 后台服务，支持 GUI 退出后持续执行规则与动态调度；未安装服务时 GUI 会自动降级至用户态本地独立模式运行。
-- **安全版本化 Named Pipe IPC 与逐命令权限隔离**：受保护 SDDL DACL + 内核级 `PIPE_REJECT_REMOTE_CLIENTS` + 客户端 PID/Session/Windows SID/提权校验 + `PermissionLevel` 命令级授权（普通用户仅限只读与同 SID 非提权进程，全局配置与高权限目标强制管理员客户端）+ 前台 PID 来源/会话/限流强校验 + 越权审计落库。
-- **进程管理、精确线程状态与多核 CPU Sets**：基于 `ProcessIdentity(pid, creation_time_100ns)` 彻底规避 PID 重用；所有采样间隔、持续时长与冷却期均采用单调时钟（`MonotonicClock`），不受系统校时跳变影响；`Suspend`/`Resume` 返回结构化线程级结果（明确区分完全成功/部分成功/跳过）；支持 `SetPriorityClass` 写后回读、`GetSystemCpuSetInformation` / `SetProcessDefaultCpuSets`（支持 >64 逻辑处理器与 Intel 混合架构 P-Core/E-Core 识别）以及一键恢复原始配置。
-- **独立动态 CPU 调度器（类 ProBalance）与指标健康保护**：完整状态机（`Normal -> CandidateObserved -> Throttled -> Cooldown`），支持系统负载与恢复迟滞、前台窗口保护、白名单、冷却时间，**默认开启 Dry Run 预览模式**；结合 `MetricStatus<T>` 在监控缺失或陈旧时自动暂停调度决策。
-- **透明安全的内存管理**：严格区分 Physical、Working Set、Private Bytes、Commit、Pagefile、System Cache 与 Kernel Pool；第一版仅使用公开 API（`GlobalMemoryStatusEx`、`GetPerformanceInfo`、`GetProcessMemoryInfo`、`EmptyWorkingSet`），拒绝使用未公开 Native API 修改全局页面列表；自动清理默认关闭且仅作用于用户明确允许的非系统进程。
-- **SQLite 持久化与批量写入**：版本化表迁移、异步批量事务写入（避免每秒高频单条提交）、自动过期数据清理与 JSON / CSV 导出。
-- **安全的在线版本更新**：默认关闭联网自动检查，由用户按需触发或在设置中开启；仅通过桌面客户端访问 GitHub Releases API（后台服务不联网），自动匹配 Windows x64 安装包与 `.sha256` 校验文件，下载后强制校验 SHA-256 哈希再拉起安装向导。
+- **安全版本化 Named Pipe IPC 与逐命令权限隔离**：受保护 SDDL DACL + 内核级 `PIPE_REJECT_REMOTE_CLIENTS` + 并发连接限流与空闲/写超时 + 客户端 PID/Session/Windows SID/提权校验 + `PermissionLevel` 命令级授权（多用户跨会话脱敏，非幂等写命令防超时重发）+ Windows `SessionChange` 会话联动 + 越权审计去重落库与手动清空日志。
+- **进程管理、EcoQoS 效率模式与多核 CPU Sets**：基于 `ProcessIdentity(pid, creation_time_100ns)` 规避 PID 重用并按实例缓存静态元数据大幅降低 Syscall 开销；支持列表/进程树双视图、Windows 10/11 公开 **EcoQoS 效率模式**（`SetProcessInformation(ProcessPowerThrottling)`）、`SetPriorityClass` 写后回读、>64 逻辑核心 CPU Sets（含 Intel P-Core/E-Core 识别与降级显式提示）以及一键恢复原始配置。
+- **独立动态 CPU 调度器（类 ProBalance）与崩溃可恢复性能模式**：完整状态机（`Normal -> CandidateObserved -> Throttled -> Cooldown`），支持系统负载与恢复迟滞、前台窗口保护、白名单、冷却时间，**默认开启 Dry Run 预览模式**；性能模式与规则触发的电源计划回滚快照持久化至 SQLite，支持规则方案 JSON 选择性导入导出。
+- **透明安全的内存管理与 PDH Standby 观测**：基于公开 API（`GlobalMemoryStatusEx`、`GetPerformanceInfo`、Windows 公开 PDH 性能计数器读取 Standby Core/Normal/Reserve 与 Modified 列表、`GetProcessMemoryInfo`、`EmptyWorkingSet`）；支持单进程/一键批量工作集清理、清理后 15s 工作集回弹有效性评估与迟滞自动清理策略，拒绝调用未公开 Native API 修改全局页面列表。
+- **SQLite 持久化、日志热重载与自动清理**：版本化表迁移（Schema v4）、带失败回队保护的批量事务写入、运行期 `log_level` 热重载、过期 `.log` 文件自动清理、手动清空日志与 JSON / CSV 导出。
+- **安全的在线静默更新**：默认关闭联网自动检查，仅由桌面端通过 HTTPS 访问 GitHub Releases API；强制校验 `.sha256` 与 Windows `WinVerifyTrust` Authenticode 完整性，原地静默覆盖安装并自动降权拉起新版桌面端（管理员会话保持提权）。
 
 ---
 

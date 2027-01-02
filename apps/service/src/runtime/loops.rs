@@ -88,6 +88,9 @@ impl ServiceRuntime {
             self.batch_buffer.push_log(l);
         }
 
+        // Persist any changes to mode/rule power-plan rollback snapshots for crash recovery.
+        self.sync_rollback_snapshots();
+
         // Record top 5 active processes for process_history (lightweight aggregation).
         let mut sorted = procs;
         sorted.sort_by(|a, b| {
@@ -140,6 +143,7 @@ impl ServiceRuntime {
 
                 // Evaluate conservative automatic memory cleaning using monotonic clock.
                 let mono_ms = self.clock.now_ms();
+                self.memory_mgr.update_effectiveness(mono_ms, &procs);
                 let clean_results = self.memory_mgr.tick_auto_clean(
                     mono_ms,
                     &snap.memory,
@@ -164,10 +168,18 @@ impl ServiceRuntime {
             let _ = self.batch_buffer.flush_if_needed(&self.storage);
         }
 
-        if should_purge
-            && let Err(e) = self.storage.purge_old_data(cfg.history_retention_days) {
+        if should_purge {
+            if let Err(e) = self.storage.purge_old_data(cfg.history_retention_days) {
                 tracing::warn!(error = %e, "Retention cleanup failed");
             }
+            let pruned_logs = optimizer_common::cleanup_old_log_files(
+                &self.paths.log_dir,
+                cfg.history_retention_days,
+            );
+            if pruned_logs > 0 {
+                tracing::info!(pruned_logs, "Pruned expired daily service log files");
+            }
+        }
     }
 
     fn track_metric_health_transition(&self, status: &MetricStatus<f32>) {

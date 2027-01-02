@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 use optimizer_common::{utc_now_ms, AppConfig, AppPaths, MonotonicClock, OptimizerError, Result};
 use optimizer_core::{
     rules::validate_rule, validate_watchdog_rule, AdvancedMemoryCapabilities,
-    BulkWorkingSetCleanResult, CpuAffinityInfo, DynamicSchedulerSnapshot, MemoryHistoryPoint,
-    MetricStatus, OperationLogEntry, PerformanceProfile, PowerPlanInfo, PowerPlatform,
-    PriorityClass, ProcessDeltaUpdate, ProcessDetail, ProcessIdentity, ProcessInfo,
-    ProcessPlatform, ProcessRule, RuleConflict, ServiceStatusInfo, SystemHistoryPoint,
-    SystemMemoryInfo, SystemPlatform, SystemSnapshot, SystemStaticInfo, WatchdogAlertEvent,
-    WatchdogRule, WorkingSetCleanResult,
+    BulkWorkingSetCleanResult, BundleImportSummary, CpuAffinityInfo, DynamicSchedulerSnapshot,
+    MemoryCleanEffectiveness, MemoryHistoryPoint, MetricStatus, ModeRollbackSnapshot,
+    OperationLogEntry, PerformanceProfile, PowerPlanInfo, PowerPlatform, PriorityClass,
+    ProcessDeltaUpdate, ProcessDetail, ProcessIdentity, ProcessInfo, ProcessPlatform, ProcessRule,
+    RuleConflict, RulePowerOverrideSnapshot, RulesProfilesBundle, ServiceStatusInfo,
+    SystemHistoryPoint, SystemMemoryInfo, SystemPlatform, SystemSnapshot, SystemStaticInfo,
+    WatchdogAlertEvent, WatchdogRule, WorkingSetCleanResult,
 };
 use optimizer_ipc::{IpcClient, IpcCommand, DEFAULT_PIPE_NAME};
 use optimizer_memory::MemoryManager;
@@ -48,6 +49,8 @@ pub struct LocalEngine {
     pub storage: Arc<StorageRepository>,
     pub batch_buffer: Arc<HistoryBatchBuffer>,
     pub config: RwLock<AppConfig>,
+    persisted_mode_rollback: Mutex<Option<ModeRollbackSnapshot>>,
+    persisted_rule_power: Mutex<Option<RulePowerOverrideSnapshot>>,
 }
 
 impl LocalEngine {
@@ -79,6 +82,10 @@ impl LocalEngine {
         let rule_engine = Arc::new(RuleEngine::new());
         let rules = storage.list_rules()?;
         let _ = rule_engine.sync_rules(rules, &platform, &process_mgr);
+        let loaded_rule_power = storage.load_rule_power_override().ok().flatten();
+        if let Some(ref ov) = loaded_rule_power {
+            rule_engine.restore_persisted_power_override(ov.clone());
+        }
 
         let watchdog = Arc::new(WatchdogExecutor::new());
         watchdog.set_rules(storage.list_watchdog_rules()?);
@@ -88,7 +95,15 @@ impl LocalEngine {
             profiles,
             config.active_performance_mode.clone(),
         ));
+        let loaded_mode_rollback = storage.load_mode_rollback_state().ok().flatten();
+        if let Some(ref snap) = loaded_mode_rollback {
+            mode_controller.restore_persisted_rollback(snap.clone());
+        }
 
+        let _ = optimizer_common::cleanup_old_log_files(
+            &paths.log_dir,
+            config.history_retention_days,
+        );
         let _ = process_mgr.refresh();
 
         Ok(Self {
@@ -105,7 +120,36 @@ impl LocalEngine {
             storage,
             batch_buffer: Arc::new(HistoryBatchBuffer::new(30)),
             config: RwLock::new(config),
+            persisted_mode_rollback: Mutex::new(loaded_mode_rollback),
+            persisted_rule_power: Mutex::new(loaded_rule_power),
         })
+    }
+
+    pub fn sync_rollback_snapshots(&self) {
+        let next_mode = self.mode_controller.rollback_snapshot();
+        {
+            let mut prev = self.persisted_mode_rollback.lock();
+            if *prev != next_mode
+                && self
+                    .storage
+                    .save_mode_rollback_state(next_mode.as_ref())
+                    .is_ok()
+            {
+                *prev = next_mode;
+            }
+        }
+        let next_rule_power = self.rule_engine.power_override_snapshot();
+        {
+            let mut prev = self.persisted_rule_power.lock();
+            if *prev != next_rule_power
+                && self
+                    .storage
+                    .save_rule_power_override(next_rule_power.as_ref())
+                    .is_ok()
+            {
+                *prev = next_rule_power;
+            }
+        }
     }
 
     pub fn tick_local(&self, flush_db: bool) -> (Option<SystemSnapshot>, Option<ProcessDeltaUpdate>) {
@@ -183,8 +227,10 @@ impl LocalEngine {
         for l in mode_logs {
             self.batch_buffer.push_log(l);
         }
+        self.sync_rollback_snapshots();
 
         if let Some(snap) = &snapshot {
+            self.memory_mgr.update_effectiveness(mono_ms, &procs);
             let clean_results = self.memory_mgr.tick_auto_clean(
                 mono_ms,
                 &snap.memory,
@@ -228,6 +274,8 @@ pub struct AppState {
     pub local: Arc<LocalEngine>,
     /// Last emitted process map used to synthesize incremental deltas even when pulling from IPC.
     prev_ipc_processes: Mutex<HashMap<ProcessIdentity, ProcessInfo>>,
+    /// Backoff deadline when `ReportForegroundPid` returns `ACCESS_DENIED` (e.g., dev build vs installed service).
+    fg_report_backoff_until: Mutex<Option<Instant>>,
 }
 
 impl AppState {
@@ -240,6 +288,7 @@ impl AppState {
             service_connected: AtomicBool::new(false),
             local,
             prev_ipc_processes: Mutex::new(HashMap::new()),
+            fg_report_backoff_until: Mutex::new(None),
         })
     }
 
@@ -254,19 +303,41 @@ impl AppState {
 
     /// Reports the interactive desktop session's active foreground window PID to the Session 0
     /// background Windows Service so dynamic scheduling protects foreground games/apps accurately.
+    /// Backs off for 60s on `ACCESS_DENIED` so a mismatched dev/installed GUI path never spams the service.
     pub async fn report_foreground_pid(&self, fg_pid: Option<u32>) {
         if !self.is_service_connected() {
             return;
         }
-        let _ = self
+        {
+            let guard = self.fg_report_backoff_until.lock();
+            if let Some(until) = *guard
+                && Instant::now() < until
+            {
+                return;
+            }
+        }
+        if let Some(Err(err)) = self
             .try_ipc::<Value>(IpcCommand::ReportForegroundPid, json!({ "pid": fg_pid }))
-            .await;
+            .await
+        {
+            let msg = err.to_string();
+            if msg.contains("ACCESS_DENIED") {
+                tracing::warn!(
+                    error = %msg,
+                    "Foreground PID report denied by service; backing off for 60s (check that GUI path matches installed service directory)"
+                );
+                *self.fg_report_backoff_until.lock() = Some(Instant::now() + Duration::from_secs(60));
+            }
+        }
     }
 
     /// Probes the Named Pipe and updates connection state.
     pub async fn probe_service(&self) -> bool {
         let ok = self.ipc.ping().await;
         self.service_connected.store(ok, Ordering::Relaxed);
+        if ok {
+            *self.fg_report_backoff_until.lock() = None;
+        }
         ok
     }
 
@@ -295,17 +366,28 @@ impl AppState {
         }
     }
 
-    /// Collects one live tick (either from Service via IPC or from local fallback engine),
-    /// computing an incremental `ProcessDeltaUpdate` to minimize GUI diff work.
-    pub async fn collect_live_tick(
+    /// Collects one live tick (either from Service via IPC or from local fallback engine).
+    ///
+    /// When connected to the background service and the GUI window is hidden/minimized to tray
+    /// (`window_visible == false`), skips `GetProcessList` completely so no large process tables
+    /// are serialized over IPC while idle in the tray. Clearing `prev_ipc_processes` ensures an
+    /// immediate `full_sync` when the user restores the window.
+    pub async fn collect_live_tick_with_visibility(
         &self,
         flush_db: bool,
+        window_visible: bool,
     ) -> (Option<SystemSnapshot>, Option<ProcessDeltaUpdate>) {
         if self.is_service_connected() {
             let snap_opt = self
                 .try_ipc::<SystemSnapshot>(IpcCommand::GetSystemSnapshot, Value::Null)
                 .await
                 .and_then(|r| r.ok());
+
+            if !window_visible {
+                self.prev_ipc_processes.lock().clear();
+                return (snap_opt, None);
+            }
+
             let procs_opt = self
                 .try_ipc::<Vec<ProcessInfo>>(IpcCommand::GetProcessList, Value::Null)
                 .await
@@ -554,6 +636,28 @@ impl AppState {
         Ok(verified)
     }
 
+    pub async fn set_process_efficiency_mode(&self, pid: u32, enabled: bool) -> Result<bool> {
+        if let Some(res) = self
+            .try_ipc::<Value>(
+                IpcCommand::SetProcessEfficiencyMode,
+                json!({ "pid": pid, "enabled": enabled }),
+            )
+            .await
+        {
+            let v = res?;
+            return Ok(v["efficiency_mode"].as_bool().unwrap_or(enabled));
+        }
+        let (verified, log, saved) = self
+            .local
+            .process_mgr
+            .set_efficiency_mode(pid, enabled, "manual", "user")?;
+        if let Some(s) = saved {
+            let _ = self.local.storage.save_process_state(&s);
+        }
+        let _ = self.local.storage.insert_operation_log(&log);
+        Ok(verified)
+    }
+
     pub async fn restore_process_original(&self, pid: u32) -> Result<OperationLogEntry> {
         if let Some(res) = self
             .try_ipc::<OperationLogEntry>(IpcCommand::RestoreProcessOriginal, json!({ "pid": pid }))
@@ -655,6 +759,19 @@ impl AppState {
             return res;
         }
         Ok(self.local.memory_mgr.clean_history())
+    }
+
+    pub async fn get_memory_clean_effectiveness(&self) -> Result<Vec<MemoryCleanEffectiveness>> {
+        if let Some(res) = self
+            .try_ipc::<Vec<MemoryCleanEffectiveness>>(
+                IpcCommand::GetMemoryCleanEffectiveness,
+                Value::Null,
+            )
+            .await
+        {
+            return res;
+        }
+        Ok(self.local.memory_mgr.effectiveness_history())
     }
 
     pub async fn get_advanced_memory_capabilities(&self) -> Result<AdvancedMemoryCapabilities> {
@@ -1005,6 +1122,23 @@ impl AppState {
         )
     }
 
+    pub async fn clear_operation_logs(&self, category: Option<String>) -> Result<usize> {
+        if let Some(res) = self
+            .try_ipc::<Value>(
+                IpcCommand::ClearOperationLogs,
+                json!({ "category": category }),
+            )
+            .await
+        {
+            let v = res?;
+            return Ok(v["deleted_rows"].as_u64().unwrap_or(0) as usize);
+        }
+        let _ = self.local.batch_buffer.flush(&self.local.storage);
+        self.local
+            .storage
+            .clear_operation_logs(category.as_deref())
+    }
+
     pub async fn export_logs_csv(
         &self,
         category: Option<String>,
@@ -1063,6 +1197,7 @@ impl AppState {
 
     pub async fn update_app_config(&self, mut next: AppConfig) -> Result<AppConfig> {
         next.normalize();
+        let _ = optimizer_common::update_log_level(&next.log_level);
         // Sync HKCU autostart in interactive user session.
         if let Err(e) = crate::autostart::set_user_autostart(next.start_with_windows) {
             tracing::warn!(error = %e, "Failed updating HKCU autostart entry");
@@ -1109,6 +1244,7 @@ impl AppState {
             return Ok(v["deleted_rows"].as_u64().unwrap_or(0) as usize);
         }
         let days = self.local.config.read().history_retention_days;
+        let _ = optimizer_common::cleanup_old_log_files(&self.local.paths.log_dir, days);
         self.local.storage.purge_old_data(days)
     }
 
@@ -1125,12 +1261,140 @@ impl AppState {
         self.local.storage.export_json(&cfg)
     }
 
+    pub async fn export_rules_bundle(&self) -> Result<String> {
+        if let Some(res) = self
+            .try_ipc::<Value>(IpcCommand::ExportRulesBundle, Value::Null)
+            .await
+        {
+            let v = res?;
+            return Ok(v["json"].as_str().unwrap_or("{}").to_string());
+        }
+        let bundle = RulesProfilesBundle {
+            version: 1,
+            exported_at_ms: utc_now_ms(),
+            rules: self.local.storage.list_rules()?,
+            watchdog_rules: self.local.storage.list_watchdog_rules()?,
+            performance_profiles: self.local.storage.list_performance_profiles()?,
+        };
+        Ok(serde_json::to_string_pretty(&bundle)?)
+    }
+
+    pub async fn import_rules_bundle(&self, json_str: String) -> Result<BundleImportSummary> {
+        if let Some(res) = self
+            .try_ipc::<BundleImportSummary>(
+                IpcCommand::ImportRulesBundle,
+                json!({ "json": json_str }),
+            )
+            .await
+        {
+            return res;
+        }
+
+        if json_str.len() > 2 * 1024 * 1024 {
+            return Err(OptimizerError::InvalidArgument(
+                "Rules bundle JSON exceeds 2 MiB safety limit".to_string(),
+            ));
+        }
+        let bundle: RulesProfilesBundle = serde_json::from_str(&json_str)?;
+        let mut summary = BundleImportSummary::default();
+        let now = utc_now_ms();
+
+        for mut rule in bundle.rules {
+            if let Err(err) = validate_rule(&rule) {
+                summary.skipped_count += 1;
+                summary
+                    .warnings
+                    .push(format!("Skipped rule '{}': {err}", rule.rule_name));
+                continue;
+            }
+            if rule.rule_id.trim().is_empty() {
+                rule.rule_id = uuid::Uuid::new_v4().to_string();
+            }
+            if rule.created_at == 0 {
+                rule.created_at = now;
+            }
+            rule.updated_at = now;
+            self.local.storage.upsert_rule(&rule)?;
+            summary.imported_rules += 1;
+        }
+
+        for mut wd in bundle.watchdog_rules {
+            if let Err(err) = validate_watchdog_rule(&wd) {
+                summary.skipped_count += 1;
+                summary
+                    .warnings
+                    .push(format!("Skipped watchdog '{}': {err}", wd.name));
+                continue;
+            }
+            if wd.id.trim().is_empty() {
+                wd.id = uuid::Uuid::new_v4().to_string();
+            }
+            if wd.created_at == 0 {
+                wd.created_at = now;
+            }
+            wd.updated_at = now;
+            self.local.storage.upsert_watchdog_rule(&wd)?;
+            summary.imported_watchdogs += 1;
+        }
+
+        for profile in bundle.performance_profiles {
+            if profile.id.trim().is_empty()
+                || profile.name.trim().is_empty()
+                || profile
+                    .target_priority
+                    .is_some_and(PriorityClass::is_dangerous)
+            {
+                summary.skipped_count += 1;
+                summary.warnings.push(format!(
+                    "Skipped invalid or dangerous profile '{}'",
+                    profile.name
+                ));
+                continue;
+            }
+            self.local.storage.upsert_performance_profile(&profile)?;
+            summary.imported_profiles += 1;
+        }
+
+        let all_rules = self.local.storage.list_rules()?;
+        let restore_logs = self.local.rule_engine.sync_rules(
+            all_rules,
+            &self.local.platform,
+            &self.local.process_mgr,
+        );
+        for l in restore_logs {
+            let _ = self.local.storage.insert_operation_log(&l);
+        }
+        self.local
+            .watchdog
+            .set_rules(self.local.storage.list_watchdog_rules()?);
+        self.local
+            .mode_controller
+            .set_profiles(self.local.storage.list_performance_profiles()?);
+
+        let mut log = OperationLogEntry::new("rule", "import_rules_bundle", "user");
+        log.after_value = Some(format!(
+            "rules={}, watchdogs={}, profiles={}, skipped={}",
+            summary.imported_rules,
+            summary.imported_watchdogs,
+            summary.imported_profiles,
+            summary.skipped_count
+        ));
+        let _ = self.local.storage.insert_operation_log(&log);
+        Ok(summary)
+    }
+
     /// Gracefully flushes local storage and optionally stops the Windows Service on GUI exit.
     pub fn on_app_exit(&self) {
         let _ = self.local.batch_buffer.flush(&self.local.storage);
         let stop_service = self.local.config.read().stop_service_on_exit;
-        if stop_service {
-            let _ = try_stop_windows_service();
+        if stop_service
+            && let Err(err) = try_stop_windows_service()
+        {
+            tracing::warn!(
+                error = %err,
+                elevated = self.local.platform.is_current_process_elevated(),
+                "Unable to stop Windows background service on GUI exit (administrator privileges are required to stop SCM services)"
+            );
         }
     }
 }

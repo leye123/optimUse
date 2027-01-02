@@ -52,19 +52,22 @@ fn runtime_enforces_ipc_authorization_and_audits_denials() {
         Some("ACCESS_DENIED")
     );
 
-    // 2. Untrusted non-elevated binary cannot spoof ReportForegroundPid
-    let fg_deny = runtime.handle_request(
-        &std_user,
-        IpcRequest::new(
-            IpcCommand::ReportForegroundPid,
-            json!({ "pid": std::process::id() }),
-        ),
-    );
-    assert!(!fg_deny.success);
-    assert_eq!(
-        fg_deny.error.as_ref().map(|e| e.code.as_str()),
-        Some("ACCESS_DENIED")
-    );
+    // 2. Untrusted non-elevated binary cannot spoof ReportForegroundPid, and repeated bursts
+    //    are all denied while coalescing duplicate SQLite audit rows within 60s.
+    for _ in 0..3 {
+        let fg_deny = runtime.handle_request(
+            &std_user,
+            IpcRequest::new(
+                IpcCommand::ReportForegroundPid,
+                json!({ "pid": std::process::id() }),
+            ),
+        );
+        assert!(!fg_deny.success);
+        assert_eq!(
+            fg_deny.error.as_ref().map(|e| e.code.as_str()),
+            Some("ACCESS_DENIED")
+        );
+    }
 
     // 3. Elevated administrator succeeds on UpsertRule & WatchdogRule
     let allow_resp = runtime.handle_request(
@@ -89,12 +92,12 @@ fn runtime_enforces_ipc_authorization_and_audits_denials() {
     );
     assert!(wd_resp.success);
 
-    // 4. Verify authorization denials were audited in operation_logs
+    // 4. Verify authorization denials were audited (exactly 2 rows: UpsertRule + coalesced ReportForegroundPid)
     let logs = runtime
         .storage
         .query_operation_logs(Some("ipc"), None, Some("authorization_denied"), 20)
         .expect("query audit logs");
-    assert!(logs.len() >= 2);
+    assert_eq!(logs.len(), 2);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

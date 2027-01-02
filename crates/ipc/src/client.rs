@@ -23,6 +23,23 @@ pub struct IpcClient {
     connection: Mutex<Option<NamedPipeClient>>,
 }
 
+enum SendAttemptError {
+    /// Failed while writing to a previously-cached pipe handle before server saw the request.
+    /// Safe to reconnect and retry even for mutating commands.
+    StaleBeforeSend(OptimizerError),
+    /// Request was already transmitted (or connection could not be established).
+    /// Only safe to auto-retry for read-only / idempotent commands.
+    AfterSendOrConnect(OptimizerError),
+}
+
+impl SendAttemptError {
+    fn into_inner(self) -> OptimizerError {
+        match self {
+            Self::StaleBeforeSend(e) | Self::AfterSendOrConnect(e) => e,
+        }
+    }
+}
+
 impl IpcClient {
     pub fn new(pipe_name: impl Into<String>, timeout: Duration) -> Self {
         Self {
@@ -36,17 +53,39 @@ impl IpcClient {
         &self.pipe_name
     }
 
-    /// Sends a typed command with JSON payload and waits for the matching response,
-    /// reconnecting once automatically if the pipe broke between calls.
+    /// Sends a typed command with JSON payload and waits for the matching response.
+    ///
+    /// Retry safety policy:
+    /// - Read-only commands retry once automatically on transport/timeout failures after reconnecting.
+    /// - Mutating commands (e.g., `SuspendProcess`, `TerminateProcess`, `CleanAllUserWorkingSets`)
+    ///   ONLY retry if a previously-cached keepalive pipe broke *before* the request could be written,
+    ///   preventing non-idempotent double execution (such as double-suspending a process on timeout).
     pub async fn send_command(&self, command: IpcCommand, payload: Value) -> Result<Value> {
         let request = IpcRequest::new(command, payload);
         match self.send_once(&request).await {
             Ok(resp) => Self::unwrap_response(resp, &request.request_id),
-            Err(first_err) => {
+            Err(attempt_err) => {
+                let can_retry = match &attempt_err {
+                    SendAttemptError::StaleBeforeSend(_) => true,
+                    SendAttemptError::AfterSendOrConnect(err) => {
+                        !command.is_mutating() && !matches!(err, OptimizerError::Serialization(_))
+                    }
+                };
+                if !can_retry {
+                    return Err(attempt_err.into_inner());
+                }
+
                 // Drop stale pipe handle and try one clean reconnect before reporting failure.
                 *self.connection.lock().await = None;
-                tracing::debug!(error = %first_err, "IPC send failed; attempting reconnect");
-                let resp = self.send_once(&request).await?;
+                tracing::debug!(
+                    command = ?command,
+                    error = %attempt_err.into_inner(),
+                    "IPC send failed safely; attempting single reconnect retry"
+                );
+                let resp = self
+                    .send_once(&request)
+                    .await
+                    .map_err(SendAttemptError::into_inner)?;
                 Self::unwrap_response(resp, &request.request_id)
             }
         }
@@ -62,23 +101,57 @@ impl IpcClient {
         *self.connection.lock().await = None;
     }
 
-    async fn send_once(&self, request: &IpcRequest) -> Result<IpcResponse> {
-        let frame = encode_frame(request)?;
+    async fn send_once(&self, request: &IpcRequest) -> std::result::Result<IpcResponse, SendAttemptError> {
+        let frame = encode_frame(request).map_err(SendAttemptError::AfterSendOrConnect)?;
         let mut guard = self.connection.lock().await;
 
+        let used_cached_conn = guard.is_some();
         if guard.is_none() {
-            let pipe = self.connect_with_retry().await?;
+            let pipe = self
+                .connect_with_retry()
+                .await
+                .map_err(SendAttemptError::AfterSendOrConnect)?;
             *guard = Some(pipe);
         }
 
-        let pipe = guard
-            .as_mut()
-            .ok_or_else(|| OptimizerError::IpcError("Pipe connection unavailable".into()))?;
+        let pipe = guard.as_mut().ok_or_else(|| {
+            SendAttemptError::AfterSendOrConnect(OptimizerError::IpcError(
+                "Pipe connection unavailable".into(),
+            ))
+        })?;
 
-        let io_future = async {
+        // Phase 1: Write request frame (if a cached pipe broke here, the server never saw it).
+        let write_res = tokio::time::timeout(self.timeout, async {
             pipe.write_all(&frame).await?;
             pipe.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
 
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                *guard = None;
+                let err = OptimizerError::Io(e);
+                return Err(if used_cached_conn {
+                    SendAttemptError::StaleBeforeSend(err)
+                } else {
+                    SendAttemptError::AfterSendOrConnect(err)
+                });
+            }
+            Err(_) => {
+                *guard = None;
+                return Err(SendAttemptError::AfterSendOrConnect(
+                    OptimizerError::Timeout(format!(
+                        "IPC request {:?} write timed out after {:?}",
+                        request.command, self.timeout
+                    )),
+                ));
+            }
+        }
+
+        // Phase 2: Read response frame (request has been sent to the pipe).
+        let read_future = async {
             let mut len_buf = [0u8; 4];
             pipe.read_exact(&mut len_buf).await?;
             let resp_len = u32::from_le_bytes(len_buf) as usize;
@@ -94,18 +167,20 @@ impl IpcClient {
             Ok(resp)
         };
 
-        match tokio::time::timeout(self.timeout, io_future).await {
+        match tokio::time::timeout(self.timeout, read_future).await {
             Ok(Ok(resp)) => Ok(resp),
             Ok(Err(e)) => {
                 *guard = None;
-                Err(e)
+                Err(SendAttemptError::AfterSendOrConnect(e))
             }
             Err(_) => {
                 *guard = None;
-                Err(OptimizerError::Timeout(format!(
-                    "IPC request {:?} timed out after {:?}",
-                    request.command, self.timeout
-                )))
+                Err(SendAttemptError::AfterSendOrConnect(
+                    OptimizerError::Timeout(format!(
+                        "IPC request {:?} timed out after {:?}",
+                        request.command, self.timeout
+                    )),
+                ))
             }
         }
     }
@@ -206,6 +281,80 @@ mod tests {
 
         assert_eq!(data["pong"], serde_json::json!(true));
         assert_eq!(data["client_pid"], serde_json::json!(std::process::id()));
+
+        let _ = tx.send(true);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn mutating_command_does_not_retry_on_timeout_while_readonly_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSlowHandler {
+            suspend_calls: Arc<AtomicUsize>,
+            ping_calls: Arc<AtomicUsize>,
+        }
+
+        impl IpcHandler for CountingSlowHandler {
+            fn handle_request(&self, _client: &ClientIdentity, request: IpcRequest) -> IpcResponse {
+                match request.command {
+                    IpcCommand::SuspendProcess => {
+                        self.suspend_calls.fetch_add(1, Ordering::SeqCst);
+                        // Exceed client's 150ms timeout so client times out after request was sent.
+                        std::thread::sleep(Duration::from_millis(320));
+                        IpcResponse::ok(request.request_id, serde_json::json!({ "ok": true }))
+                    }
+                    IpcCommand::Ping => {
+                        let attempt = self.ping_calls.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            std::thread::sleep(Duration::from_millis(320));
+                        }
+                        IpcResponse::ok(request.request_id, serde_json::json!({ "pong": true }))
+                    }
+                    _ => IpcResponse::err(
+                        request.request_id,
+                        &OptimizerError::InvalidArgument("unused".into()),
+                    ),
+                }
+            }
+        }
+
+        let pipe_name = format!(
+            r"\\.\pipe\RustSystemOptimizer_RetryPolicy_{}",
+            std::process::id()
+        );
+        let suspend_calls = Arc::new(AtomicUsize::new(0));
+        let ping_calls = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(CountingSlowHandler {
+            suspend_calls: Arc::clone(&suspend_calls),
+            ping_calls: Arc::clone(&ping_calls),
+        });
+
+        let (tx, rx) = watch::channel(false);
+        let srv = IpcServer::new(pipe_name.clone());
+        let srv_task = tokio::spawn(async move {
+            let _ = srv.run(handler, rx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let client = IpcClient::new(pipe_name, Duration::from_millis(150));
+
+        // 1. Mutating SuspendProcess times out -> MUST NOT be retried (would double-suspend!)
+        let mut_res = client
+            .send_command(IpcCommand::SuspendProcess, serde_json::json!({ "pid": 1234 }))
+            .await;
+        assert!(mut_res.is_err(), "mutating timeout should fail");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            suspend_calls.load(Ordering::SeqCst),
+            1,
+            "mutating command must never be retried after timeout"
+        );
+
+        // 2. Read-only Ping times out on attempt 1 -> retries cleanly and succeeds on attempt 2!
+        let ping_res = client.send_command(IpcCommand::Ping, Value::Null).await;
+        assert!(ping_res.is_ok(), "read-only Ping should succeed on retry: {ping_res:?}");
+        assert_eq!(ping_calls.load(Ordering::SeqCst), 2);
 
         let _ = tx.send(true);
         let _ = srv_task.await;

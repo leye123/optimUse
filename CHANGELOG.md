@@ -2,6 +2,40 @@
 
 All notable changes to **Rust System Optimizer** are documented in this file.
 
+## [0.3.0] - 2027-01-02
+
+### Security & IPC Hardening (P0)
+- **Named Pipe Server DoS Protection**: Added concurrency semaphore cap (`DEFAULT_MAX_CONCURRENT_CLIENTS = 32`), idle connection timeout (`90s`), write/flush timeout (`10s`), and clean shutdown cancellation in `crates/ipc/src/server.rs`.
+- **Idempotency-Aware IPC Client Retry**: Split pre-send stale keepalive errors from post-send/timeout errors in `crates/ipc/src/client.rs` so non-idempotent mutating commands (`SuspendProcess`, `TerminateProcess`, `CleanAllUserWorkingSets`) never retry after a timeout (preventing double-suspend).
+- **Multi-User Isolation & `SessionChange` Integration**:
+  - Upgraded `ExportDataJson` and `ClearOperationLogs` to `PermissionLevel::SystemAdministration` (elevated Administrator required).
+  - Redacted cross-session `exe_path` / `username` / `user_sid` and other users' interactive operation logs when queried by non-elevated clients.
+  - Wired Windows SCM `SessionChange` notifications (Lock / Logoff / Disconnect) into `ServiceRuntime::on_session_change` to immediately clear stale foreground PID cache for locked/logged-off sessions.
+- **Foreground Denial Audit Deduplication & Auto-Heal**: Made trusted client path matching case-insensitive on Windows, included exact rejected client path in diagnostic errors, coalesced repeated identical `authorization_denied` SQLite audit rows per `(client_pid, command)` within `60s`, added 60s client-side backoff on `ACCESS_DENIED`, and updated both the NSIS installer and installed GUI startup to auto-heal stale `HKCU\...\Run\RustSystemOptimizer` paths.
+- **Installer Authenticode Verification & De-Elevated Silent Relaunch**:
+  - Added documented Win32 `WinVerifyTrust` Authenticode inspection in `updater.rs` (both after download and right before launch), rejecting and deleting corrupt/tampered/invalidly-signed files while displaying verified/unsigned status in Settings.
+  - Added Explorer-token de-elevation (`GetShellWindow` + `DuplicateTokenEx` + `CreateProcessWithTokenW` via `--deelevate-relaunch`) so non-admin users performing silent in-place updates return cleanly to their standard interactive desktop token (admin sessions preserve elevation via `/KEEP_ELEVATED`).
+
+### Reliability & Performance (P1)
+- **Accurate Disk I/O Rate Calculation**: Scaled `sysinfo::Disk::usage()` byte deltas by actual monotonic elapsed time (`dt_secs`) so non-1000ms refresh intervals report exact bytes/sec.
+- **Crash-Safe Rollback Persistence**: Persisted active Performance/Game Mode and Rule Windows Power Plan rollback snapshots to SQLite (`mode_rollback_state`, `rule_power_override`) only on state transitions so service crashes or upgrades cleanly restore prior power plans on exit; pruned exited processes every tick from `PerformanceModeController` and audited previously-swallowed `apply_profile` failures (`AccessDenied`, etc.) once per process instance.
+- **Storage, Logging & SCM Fixes**:
+  - Re-queued drained telemetry/audit rows on transient SQLite write failure with bounded caps in `HistoryBatchBuffer`.
+  - Added dynamic `log_level` hot-reload (`tracing_subscriber::reload`) and automatic pruning of expired daily `.log` files by `history_retention_days`.
+  - Added SCM state polling in `start_service()` / `stop_service()`, explicit `CpuAffinityMode` fallback observability + order-insensitive `cpu_sets_equal`, and confirmation + error handling on performance profile deletion.
+- **Low-Footprint Optimizations**:
+  - Cached immutable per-`ProcessIdentity` metadata (`exe_path`, `session_id`, token user/SID/elevation) and `SID -> AccountName` in `enumerate.rs` with per-tick exited-process pruning.
+  - Skipped full `GetProcessList` IPC pulls and WebView2 event emissions while the desktop window is hidden/minimized to tray, with instant `tokio::sync::Notify` refresh upon restoring from tray.
+  - Split Vite production bundle into `vendor-vue`, `vendor-echarts`, `vendor-naive-ui`, and a compact `157 kB` app chunk.
+
+### New Capabilities & Engineering (P2)
+- **Windows 10/11 EcoQoS Efficiency Mode**: Implemented documented `GetProcessInformation` / `SetProcessInformation(ProcessPowerThrottling)` across platform, `ProcessManager` (with rollback), SQLite Schema v4 (`process_rules.efficiency_mode`), `RuleEngine`, IPC, Processes right-click menu + `EcoQoS` badge, and Rule Editor.
+- **Documented Public PDH Standby Memory Monitoring**: Added language-independent English PDH performance counter reader (`\Memory\Standby Cache Core/Normal/Reserve Bytes`, `Modified Page List Bytes`, `Free & Zero Page List Bytes`) without touching undocumented native APIs, surfaced on the Memory Management dashboard.
+- **Memory Cleaning Effectiveness (15s Rebound Tracker)**: Automatically evaluates working-set rebound 15 seconds (monotonic) after `EmptyWorkingSet` using already-sampled process data and classifies outcomes (`Effective`, `PartialRebound`, `HighRebound`, `ProcessExited`).
+- **Manual Clear Operation Logs**: Added Admin-authorized `ClearOperationLogs` (clear all or currently filtered category) with confirmation dialog and inline failure/denial error details in `LogsView.vue`.
+- **Rules & Profiles Bundle Import/Export + Process Tree View**: Added validated selective JSON export/import of process rules, Watchdogs, and performance profiles, plus a cycle-safe Flat / Process Tree view toggle in `ProcessesView.vue`.
+- **Engineering & CI E2E**: Added global `install_panic_hook` writing panics + backtraces to daily logs, 25-cycle Windows handle-leak soak test, `buildProcessTree` Vitest suite, and automated GitHub Actions `installer-e2e` job testing NSIS build → `/S` silent install → service running check → `/S` silent upgrade → `/S` silent uninstall.
+
 ## [0.2.1] - 2026-12-30
 
 ### Memory Management Improvements

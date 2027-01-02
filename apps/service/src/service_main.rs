@@ -1,12 +1,14 @@
 //! Windows Service Control Dispatcher entry point handling Stop, Shutdown, and SessionChange.
 
 use std::ffi::OsString;
+use std::sync::Arc;
 use std::time::Duration;
 
 use optimizer_common::{init_logging, AppConfig, AppPaths};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use windows_service::service::{
-    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+    ServiceType, SessionChangeReason,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
@@ -32,8 +34,10 @@ fn run_service_body() -> anyhow::Result<()> {
     let _ = paths.ensure_dirs();
     let cfg = AppConfig::load_from_file(&paths.config_file).unwrap_or_default();
     let _log_guard = init_logging("service", &paths.log_dir, &cfg.log_level)?;
+    optimizer_common::install_panic_hook("service");
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (session_tx, mut session_rx) = mpsc::unbounded_channel::<(u32, SessionChangeReason)>();
 
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         match control_event {
@@ -48,6 +52,7 @@ fn run_service_body() -> anyhow::Result<()> {
                     reason = ?param.reason,
                     "Windows user session state changed"
                 );
+                let _ = session_tx.send((param.notification.session_id, param.reason));
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -86,6 +91,33 @@ fn run_service_body() -> anyhow::Result<()> {
         .worker_threads(4)
         .thread_name("rso-service")
         .build()?;
+
+    let rt_sessions = Arc::clone(&runtime);
+    let mut rx_session_shutdown = shutdown_rx.clone();
+    tokio_rt.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = rx_session_shutdown.changed() => {
+                    if *rx_session_shutdown.borrow() {
+                        break;
+                    }
+                }
+                maybe_ev = session_rx.recv() => {
+                    let Some((session_id, reason)) = maybe_ev else {
+                        break;
+                    };
+                    let clears_foreground = matches!(
+                        reason,
+                        SessionChangeReason::SessionLogoff
+                            | SessionChangeReason::SessionLock
+                            | SessionChangeReason::ConsoleDisconnect
+                            | SessionChangeReason::RemoteDisconnect
+                    );
+                    rt_sessions.on_session_change(session_id, clears_foreground, &format!("{reason:?}"));
+                }
+            }
+        }
+    });
 
     let run_res = tokio_rt.block_on(runtime.run_until_shutdown(shutdown_rx));
 

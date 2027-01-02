@@ -12,12 +12,16 @@ mod loops;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use optimizer_common::{AppConfig, AppPaths, MonotonicClock, Result};
-use optimizer_core::{OperationLogEntry, ProcessPlatform, SystemPlatform};
+use optimizer_core::{
+    ModeRollbackSnapshot, OperationLogEntry, ProcessPlatform, RulePowerOverrideSnapshot,
+    SystemPlatform,
+};
 use optimizer_ipc::{
     ClientIdentity, IpcHandler, IpcRequest, IpcResponse, IpcServer, DEFAULT_PIPE_NAME,
 };
@@ -27,7 +31,7 @@ use optimizer_process::ProcessManager;
 use optimizer_rules::{PerformanceModeController, RuleEngine, WatchdogExecutor};
 use optimizer_storage::{HistoryBatchBuffer, StorageRepository};
 use optimizer_windows::WindowsPlatform;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 
 use self::authorization::AuthPolicy;
@@ -52,6 +56,11 @@ pub struct ServiceRuntime {
     pub(crate) config: RwLock<AppConfig>,
     pub(crate) foreground: ForegroundTracker,
     pub(crate) metric_healthy_flag: AtomicBool,
+    pub(crate) persisted_mode_rollback: Mutex<Option<ModeRollbackSnapshot>>,
+    pub(crate) persisted_rule_power: Mutex<Option<RulePowerOverrideSnapshot>>,
+    /// Rate-limits duplicate `authorization_denied` audit rows per `(client_pid, command)` so a
+    /// misconfigured/stale client polling every 2s cannot flood SQLite `operation_logs`.
+    pub(crate) denied_audit_cooldown: Mutex<HashMap<(u32, String), Instant>>,
 }
 
 impl ServiceRuntime {
@@ -98,6 +107,10 @@ impl ServiceRuntime {
         let rule_engine = Arc::new(RuleEngine::new());
         let rules = storage.list_rules()?;
         let _ = rule_engine.sync_rules(rules, &platform, &process_mgr);
+        let loaded_rule_power = storage.load_rule_power_override().ok().flatten();
+        if let Some(ref ov) = loaded_rule_power {
+            rule_engine.restore_persisted_power_override(ov.clone());
+        }
 
         let watchdog = Arc::new(WatchdogExecutor::new());
         watchdog.set_rules(storage.list_watchdog_rules()?);
@@ -107,6 +120,16 @@ impl ServiceRuntime {
             profiles,
             config.active_performance_mode.clone(),
         ));
+        let loaded_mode_rollback = storage.load_mode_rollback_state().ok().flatten();
+        if let Some(ref snap) = loaded_mode_rollback {
+            mode_controller.restore_persisted_rollback(snap.clone());
+        }
+
+        // Clean up expired daily log files on startup as well.
+        let _ = optimizer_common::cleanup_old_log_files(
+            &paths.log_dir,
+            config.history_retention_days,
+        );
 
         // Initial warm-up refresh so first GUI query immediately has live data.
         let _ = process_mgr.refresh();
@@ -138,6 +161,9 @@ impl ServiceRuntime {
             config: RwLock::new(config),
             foreground: ForegroundTracker::new(),
             metric_healthy_flag: AtomicBool::new(initial_healthy),
+            persisted_mode_rollback: Mutex::new(loaded_mode_rollback),
+            persisted_rule_power: Mutex::new(loaded_rule_power),
+            denied_audit_cooldown: Mutex::new(HashMap::new()),
         });
 
         let mut startup_log = OperationLogEntry::new("service", "service_started", "service");
@@ -149,6 +175,58 @@ impl ServiceRuntime {
         let _ = runtime.storage.insert_operation_log(&startup_log);
 
         Ok(runtime)
+    }
+
+    /// Persists active mode/rule power-plan rollback snapshots to SQLite ONLY when changed,
+    /// ensuring crash/restart recovery without unnecessary disk writes on idle ticks.
+    pub(crate) fn sync_rollback_snapshots(&self) {
+        let next_mode = self.mode_controller.rollback_snapshot();
+        {
+            let mut prev = self.persisted_mode_rollback.lock();
+            if *prev != next_mode {
+                if let Err(e) = self.storage.save_mode_rollback_state(next_mode.as_ref()) {
+                    tracing::warn!(error = %e, "Failed persisting performance mode rollback state");
+                } else {
+                    *prev = next_mode;
+                }
+            }
+        }
+
+        let next_rule_power = self.rule_engine.power_override_snapshot();
+        {
+            let mut prev = self.persisted_rule_power.lock();
+            if *prev != next_rule_power {
+                if let Err(e) = self
+                    .storage
+                    .save_rule_power_override(next_rule_power.as_ref())
+                {
+                    tracing::warn!(error = %e, "Failed persisting rule power-plan rollback state");
+                } else {
+                    *prev = next_rule_power;
+                }
+            }
+        }
+    }
+
+    /// Handles Windows SCM `SessionChange` notifications (Lock / Logoff / Disconnect / Switch).
+    /// Clears stale foreground PID tracking for locked or logged-off sessions so background
+    /// dynamic scheduling does not mistakenly treat a locked desktop window as active foreground.
+    pub fn on_session_change(
+        &self,
+        session_id: u32,
+        clears_foreground: bool,
+        reason_label: &str,
+    ) {
+        if clears_foreground && self.foreground.clear_for_session(session_id) {
+            tracing::info!(
+                session_id,
+                reason = reason_label,
+                "Cleared cached foreground PID due to Windows session state change"
+            );
+            let mut log = OperationLogEntry::new("service", "session_foreground_cleared", "service");
+            log.after_value = Some(format!("session={session_id}, reason={reason_label}"));
+            self.batch_buffer.push_log(log);
+        }
     }
 
     /// Runs all background monitoring loops and the secured Named Pipe IPC server

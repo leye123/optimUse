@@ -84,6 +84,7 @@ fn main() -> anyhow::Result<()> {
             paths.ensure_dirs()?;
             let cfg = AppConfig::load_from_file(&paths.config_file).unwrap_or_default();
             let _log_guard = init_logging("service-console", &paths.log_dir, &cfg.log_level)?;
+            optimizer_common::install_panic_hook("service-console");
 
             println!(
                 "Running Rust System Optimizer Service in console mode (data: {}). Press Ctrl+C to exit.",

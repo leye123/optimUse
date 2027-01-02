@@ -11,7 +11,7 @@
             </div>
           </n-alert>
 
-          <n-space justify="space-between" align="center">
+          <n-space justify="space-between" align="center" wrap>
             <n-space align="center">
               <span>{{ t.rules.autoApplyLabel }}:</span>
               <n-switch
@@ -19,9 +19,24 @@
                 @update:value="toggleRulesAutoApply"
               />
             </n-space>
-            <n-button type="primary" size="small" @click="openNewRule">
-              {{ t.rules.addRule }}
-            </n-button>
+            <n-space align="center">
+              <n-button size="small" @click="exportBundle">
+                {{ t.rules.exportBundleBtn }}
+              </n-button>
+              <n-button size="small" @click="triggerImportBundle">
+                {{ t.rules.importBundleBtn }}
+              </n-button>
+              <input
+                ref="importFileInput"
+                type="file"
+                accept=".json,application/json"
+                style="display: none"
+                @change="handleImportBundleFile"
+              />
+              <n-button type="primary" size="small" @click="openNewRule">
+                {{ t.rules.addRule }}
+              </n-button>
+            </n-space>
           </n-space>
 
           <n-data-table
@@ -585,6 +600,52 @@ onMounted(async () => {
 function openNewRule() {
   editingRule.value = null;
   editorShow.value = true;
+}
+
+const importFileInput = ref<HTMLInputElement | null>(null);
+
+async function exportBundle() {
+  try {
+    const jsonStr = await backend.exportRulesBundle();
+    const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `rso-rules-bundle-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    message.success(t.value.rules.msgBundleExported);
+  } catch (err) {
+    message.error(String(err));
+  }
+}
+
+function triggerImportBundle() {
+  importFileInput.value?.click();
+}
+
+async function handleImportBundleFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const summary = await backend.importRulesBundle(text);
+    message.success(
+      t.value.rules.msgBundleImported
+        .replace('{rules}', String(summary.imported_rules))
+        .replace('{watchdogs}', String(summary.imported_watchdogs))
+        .replace('{profiles}', String(summary.imported_profiles))
+        .replace('{skipped}', String(summary.skipped_count)),
+    );
+    if (summary.warnings.length > 0) {
+      message.warning(summary.warnings.slice(0, 3).join('; '));
+    }
+    await Promise.all([loadRules(), loadWatchdog()]);
+  } catch (err) {
+    message.error(String(err));
+  }
 }
 
 async function toggleRulesAutoApply(val: boolean) {

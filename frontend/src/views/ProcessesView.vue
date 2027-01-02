@@ -18,6 +18,11 @@
             :options="filterOptions"
           />
 
+          <n-radio-group v-model:value="viewMode" size="small">
+            <n-radio-button value="flat">{{ t.processes.viewFlat }}</n-radio-button>
+            <n-radio-button value="tree">{{ t.processes.viewTree }}</n-radio-button>
+          </n-radio-group>
+
           <n-popover trigger="click" placement="bottom-start">
             <template #trigger>
               <n-button size="small">{{ t.processes.columns }}</n-button>
@@ -52,12 +57,13 @@
     <n-card size="small" content-style="padding: 0">
       <n-data-table
         size="small"
-        virtual-scroll
+        :virtual-scroll="viewMode === 'flat'"
         :max-height="tableHeight"
         :columns="columns"
-        :data="filteredProcesses"
+        :data="tableData"
         :row-key="(r: ProcessInfo) => `${r.identity.pid}:${r.identity.creation_time_100ns}`"
         :row-props="rowProps"
+        :default-expand-all="viewMode === 'tree'"
         @update:sorter="handleSorterChange"
         @unstable-column-resize="handleColumnResize"
         striped
@@ -130,6 +136,7 @@ import { useAppStore } from '@/stores/app';
 import { useMonitorStore } from '@/stores/monitor';
 import { useI18n } from '@/i18n';
 import {
+  buildProcessTree,
   clonePlain,
   formatBytes,
   formatPriority,
@@ -146,6 +153,7 @@ const dialog = useDialog();
 const { t, locale, processStatusLabel } = useI18n();
 
 const searchText = ref('');
+const viewMode = ref<'flat' | 'tree'>('flat');
 const filterMode = ref<'all' | 'managed' | 'elevated' | 'user'>(
   (appStore.config.process_table?.filter_mode as 'all' | 'managed' | 'elevated' | 'user') || 'all',
 );
@@ -255,6 +263,12 @@ const filteredProcesses = computed(() => {
   });
 });
 
+const tableData = computed(() =>
+  viewMode.value === 'tree'
+    ? buildProcessTree(filteredProcesses.value)
+    : filteredProcesses.value,
+);
+
 const columns = computed<DataTableColumns<ProcessInfo>>(() => {
   const cols: DataTableColumns<ProcessInfo> = [
     {
@@ -276,6 +290,9 @@ const columns = computed<DataTableColumns<ProcessInfo>>(() => {
             : null,
           row.managed_by_rule
             ? h(NTag, { size: 'tiny', type: 'success', bordered: false }, () => t.value.processes.ruleBadge)
+            : null,
+          row.efficiency_mode
+            ? h(NTag, { size: 'tiny', type: 'success', bordered: true }, () => t.value.processes.ecoBadge)
             : null,
         ]),
     },
@@ -447,6 +464,13 @@ const ctxOptions = computed<DropdownOption[]>(() => {
       ],
     },
     { label: t.value.processes.setCpuSets, key: 'cpu_sets', disabled: prot },
+    {
+      label: ctxMenu.proc?.efficiency_mode
+        ? t.value.processes.disableEcoMode
+        : t.value.processes.enableEcoMode,
+      key: 'toggle_eco',
+      disabled: prot,
+    },
     { label: t.value.processes.cleanWs, key: 'clean_ws', disabled: prot },
     { label: t.value.processes.restoreOrig, key: 'restore', disabled: prot },
     { type: 'divider', key: 'd1' },
@@ -524,6 +548,20 @@ async function handleContextSelect(key: string) {
     cpuModal.proc = proc;
     cpuModal.selected = [...proc.cpu_sets];
     cpuModal.show = true;
+    return;
+  }
+
+  if (key === 'toggle_eco') {
+    const nextEco = !Boolean(proc.efficiency_mode);
+    try {
+      const verified = await backend.setProcessEfficiencyMode(proc.pid, nextEco);
+      message.success(
+        `${verified ? t.value.processes.msgEcoEnabled : t.value.processes.msgEcoDisabled}: ${proc.name}`,
+      );
+      await monitorStore.refreshProcessesNow();
+    } catch (err) {
+      message.error(String(err));
+    }
     return;
   }
 
@@ -627,8 +665,15 @@ async function handleContextSelect(key: string) {
 async function saveCpuSetsModal() {
   if (!cpuModal.proc) return;
   try {
-    await backend.setProcessCpuSets(cpuModal.proc.pid, cpuModal.selected);
-    message.success(t.value.processes.msgCpuSetsApplied);
+    const info = await backend.setProcessCpuSets(cpuModal.proc.pid, cpuModal.selected);
+    if (info.mode === 'legacy_affinity_fallback') {
+      message.warning(
+        info.fallback_reason ||
+          `${t.value.processes.msgCpuSetsApplied} (Legacy Group-0 Affinity Fallback)`,
+      );
+    } else {
+      message.success(t.value.processes.msgCpuSetsApplied);
+    }
     cpuModal.show = false;
     await monitorStore.refreshProcessesNow();
   } catch (err) {

@@ -5,9 +5,9 @@ use std::path::Path;
 
 use optimizer_common::{AppConfig, OptimizerError, Result};
 use optimizer_core::{
-    MatchingMode, MemoryHistoryPoint, OperationLogEntry, PerformanceProfile, PriorityClass,
-    ProcessIdentity, ProcessRule, RuleCondition, SavedProcessState, SystemHistoryPoint,
-    WatchdogRule,
+    MatchingMode, MemoryHistoryPoint, ModeRollbackSnapshot, OperationLogEntry, PerformanceProfile,
+    PriorityClass, ProcessIdentity, ProcessRule, RuleCondition, RulePowerOverrideSnapshot,
+    SavedProcessState, SystemHistoryPoint, WatchdogRule,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -107,6 +107,103 @@ impl StorageRepository {
         }
     }
 
+    // ---------- Persistent Mode & Rule Power-Plan Rollback Snapshots ----------
+
+    pub fn save_mode_rollback_state(&self, state: Option<&ModeRollbackSnapshot>) -> Result<()> {
+        let conn = self.conn.lock();
+        match state {
+            Some(snap) => {
+                let json = serde_json::to_string(snap)?;
+                let now = chrono::Utc::now().timestamp_millis();
+                conn.execute(
+                    "INSERT INTO app_settings (key, value, updated_at) VALUES ('mode_rollback_state', ?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![json, now],
+                )
+                .map_err(|e| {
+                    OptimizerError::StorageError(format!("Save mode_rollback_state failed: {e}"))
+                })?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM app_settings WHERE key = 'mode_rollback_state'",
+                    [],
+                )
+                .map_err(|e| {
+                    OptimizerError::StorageError(format!("Clear mode_rollback_state failed: {e}"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_mode_rollback_state(&self) -> Result<Option<ModeRollbackSnapshot>> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'mode_rollback_state'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                OptimizerError::StorageError(format!("Load mode_rollback_state failed: {e}"))
+            })?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s).ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_rule_power_override(
+        &self,
+        state: Option<&RulePowerOverrideSnapshot>,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        match state {
+            Some(snap) => {
+                let json = serde_json::to_string(snap)?;
+                let now = chrono::Utc::now().timestamp_millis();
+                conn.execute(
+                    "INSERT INTO app_settings (key, value, updated_at) VALUES ('rule_power_override', ?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![json, now],
+                )
+                .map_err(|e| {
+                    OptimizerError::StorageError(format!("Save rule_power_override failed: {e}"))
+                })?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM app_settings WHERE key = 'rule_power_override'",
+                    [],
+                )
+                .map_err(|e| {
+                    OptimizerError::StorageError(format!("Clear rule_power_override failed: {e}"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_rule_power_override(&self) -> Result<Option<RulePowerOverrideSnapshot>> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'rule_power_override'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                OptimizerError::StorageError(format!("Load rule_power_override failed: {e}"))
+            })?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s).ok()),
+            None => Ok(None),
+        }
+    }
+
     // ---------- Process Rules ----------
 
     pub fn list_rules(&self) -> Result<Vec<ProcessRule>> {
@@ -114,7 +211,7 @@ impl StorageRepository {
         let mut stmt = conn
             .prepare(
                 "SELECT rule_id, rule_name, enabled, process_name, executable_path, parent_process_name,
-                        matching_mode, priority, cpu_sets_json, memory_cleaning_enabled, power_plan_guid,
+                        matching_mode, priority, cpu_sets_json, efficiency_mode, memory_cleaning_enabled, power_plan_guid,
                         restore_on_exit, condition_json, cooldown_secs, created_at, updated_at
                  FROM process_rules ORDER BY created_at ASC",
             )
@@ -125,7 +222,8 @@ impl StorageRepository {
                 let mode_str: String = row.get(6)?;
                 let prio_str: Option<String> = row.get(7)?;
                 let cpu_sets_json: Option<String> = row.get(8)?;
-                let cond_json: String = row.get(12)?;
+                let eco_raw: Option<i64> = row.get(9)?;
+                let cond_json: String = row.get(13)?;
 
                 let matching_mode: MatchingMode =
                     serde_json::from_str(&mode_str).unwrap_or(MatchingMode::ExactName);
@@ -146,13 +244,14 @@ impl StorageRepository {
                     matching_mode,
                     priority,
                     cpu_sets,
-                    memory_cleaning_enabled: row.get::<_, i64>(9)? != 0,
-                    power_plan_guid: row.get(10)?,
-                    restore_on_exit: row.get::<_, i64>(11)? != 0,
+                    efficiency_mode: eco_raw.map(|v| v != 0),
+                    memory_cleaning_enabled: row.get::<_, i64>(10)? != 0,
+                    power_plan_guid: row.get(11)?,
+                    restore_on_exit: row.get::<_, i64>(12)? != 0,
                     condition,
-                    cooldown_secs: row.get::<_, i64>(13)?.max(0) as u64,
-                    created_at: row.get(14)?,
-                    updated_at: row.get(15)?,
+                    cooldown_secs: row.get::<_, i64>(14)?.max(0) as u64,
+                    created_at: row.get(15)?,
+                    updated_at: row.get(16)?,
                 })
             })
             .map_err(|e| OptimizerError::StorageError(format!("Query list_rules failed: {e}")))?;
@@ -182,9 +281,9 @@ impl StorageRepository {
         conn.execute(
             "INSERT INTO process_rules (
                 rule_id, rule_name, enabled, process_name, executable_path, parent_process_name,
-                matching_mode, priority, cpu_sets_json, memory_cleaning_enabled, power_plan_guid,
+                matching_mode, priority, cpu_sets_json, efficiency_mode, memory_cleaning_enabled, power_plan_guid,
                 restore_on_exit, condition_json, cooldown_secs, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(rule_id) DO UPDATE SET
                 rule_name = excluded.rule_name,
                 enabled = excluded.enabled,
@@ -194,6 +293,7 @@ impl StorageRepository {
                 matching_mode = excluded.matching_mode,
                 priority = excluded.priority,
                 cpu_sets_json = excluded.cpu_sets_json,
+                efficiency_mode = excluded.efficiency_mode,
                 memory_cleaning_enabled = excluded.memory_cleaning_enabled,
                 power_plan_guid = excluded.power_plan_guid,
                 restore_on_exit = excluded.restore_on_exit,
@@ -210,6 +310,7 @@ impl StorageRepository {
                 mode_json,
                 prio_json,
                 cpu_sets_json,
+                rule.efficiency_mode.map(i64::from),
                 i64::from(rule.memory_cleaning_enabled),
                 rule.power_plan_guid,
                 i64::from(rule.restore_on_exit),
@@ -483,6 +584,41 @@ impl StorageRepository {
         self.insert_telemetry_batch(&[], &[], &[], std::slice::from_ref(log))
     }
 
+    /// Manually deletes rows from `operation_logs` (either all rows when `category` is `None`,
+    /// or matching one/more comma-separated categories such as `"ipc"`).
+    pub fn clear_operation_logs(&self, category: Option<&str>) -> Result<usize> {
+        let conn = self.conn.lock();
+        let cats: Vec<String> = category
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "all")
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let deleted = if cats.is_empty() {
+            conn.execute("DELETE FROM operation_logs", [])
+                .map_err(|e| {
+                    OptimizerError::StorageError(format!("Clear all operation_logs failed: {e}"))
+                })?
+        } else {
+            let placeholders = (1..=cats.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("DELETE FROM operation_logs WHERE category IN ({placeholders})");
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                cats.iter().map(|c| c as &dyn rusqlite::ToSql).collect();
+            conn.execute(&sql, params_vec.as_slice()).map_err(|e| {
+                OptimizerError::StorageError(format!("Clear filtered operation_logs failed: {e}"))
+            })?
+        };
+
+        Ok(deleted)
+    }
+
     pub fn query_operation_logs(
         &self,
         category: Option<&str>,
@@ -595,40 +731,7 @@ impl StorageRepository {
         limit: usize,
     ) -> Result<String> {
         let rows = self.query_operation_logs(category, since_ms, search, limit)?;
-        let mut csv = String::with_capacity(rows.len() * 120 + 128);
-        csv.push('\u{FEFF}');
-        csv.push_str(
-            "id,timestamp_utc,category,action,target_pid,target_process,before_value,after_value,success,dry_run,error_message,actor\r\n",
-        );
-
-        for row in rows {
-            let ts_str = chrono::DateTime::from_timestamp_millis(row.timestamp_ms)
-                .map(|dt| dt.to_rfc3339())
-                .unwrap_or_else(|| row.timestamp_ms.to_string());
-            let fields = [
-                row.id.to_string(),
-                ts_str,
-                row.category,
-                row.action,
-                row.target_pid.map(|p| p.to_string()).unwrap_or_default(),
-                row.target_process.unwrap_or_default(),
-                row.before_value.unwrap_or_default(),
-                row.after_value.unwrap_or_default(),
-                row.success.to_string(),
-                row.dry_run.to_string(),
-                row.error_message.unwrap_or_default(),
-                row.actor,
-            ];
-            for (idx, field) in fields.iter().enumerate() {
-                if idx > 0 {
-                    csv.push(',');
-                }
-                csv.push_str(&escape_csv_field(field));
-            }
-            csv.push_str("\r\n");
-        }
-
-        Ok(csv)
+        Ok(format_logs_csv(&rows))
     }
 
     pub fn query_system_history(&self, since_ms: i64, limit: usize) -> Result<Vec<SystemHistoryPoint>> {
@@ -736,6 +839,43 @@ impl StorageRepository {
     }
 }
 
+/// Formats a slice of [`OperationLogEntry`] rows as UTF-8 BOM RFC-4180 CSV.
+pub fn format_logs_csv(rows: &[OperationLogEntry]) -> String {
+    let mut csv = String::with_capacity(rows.len() * 120 + 128);
+    csv.push('\u{FEFF}');
+    csv.push_str(
+        "id,timestamp_utc,category,action,target_pid,target_process,before_value,after_value,success,dry_run,error_message,actor\r\n",
+    );
+
+    for row in rows {
+        let ts_str = chrono::DateTime::from_timestamp_millis(row.timestamp_ms)
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|| row.timestamp_ms.to_string());
+        let fields = [
+            row.id.to_string(),
+            ts_str,
+            row.category.clone(),
+            row.action.clone(),
+            row.target_pid.map(|p| p.to_string()).unwrap_or_default(),
+            row.target_process.clone().unwrap_or_default(),
+            row.before_value.clone().unwrap_or_default(),
+            row.after_value.clone().unwrap_or_default(),
+            row.success.to_string(),
+            row.dry_run.to_string(),
+            row.error_message.clone().unwrap_or_default(),
+            row.actor.clone(),
+        ];
+        for (idx, field) in fields.iter().enumerate() {
+            if idx > 0 {
+                csv.push(',');
+            }
+            csv.push_str(&escape_csv_field(field));
+        }
+        csv.push_str("\r\n");
+    }
+    csv
+}
+
 fn escape_csv_field(field: &str) -> String {
     if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
         format!("\"{}\"", field.replace('"', "\"\""))
@@ -808,5 +948,21 @@ mod tests {
 
         assert!(repo.delete_rule(&rule.rule_id).expect("delete rule"));
         assert!(repo.list_rules().expect("list after delete").is_empty());
+
+        // Manual clear operation_logs (filtered by category and full clear)
+        repo.insert_operation_log(&OperationLogEntry::new("ipc", "authorization_denied", "ipc:u"))
+            .expect("insert ipc log");
+        let cleared_ipc = repo.clear_operation_logs(Some("ipc")).expect("clear ipc");
+        assert_eq!(cleared_ipc, 1);
+        assert!(repo
+            .query_operation_logs(Some("ipc"), None, None, 20)
+            .expect("query ipc")
+            .is_empty());
+        let cleared_all = repo.clear_operation_logs(None).expect("clear all");
+        assert!(cleared_all >= 1);
+        assert!(repo
+            .query_operation_logs(None, None, None, 20)
+            .expect("query all")
+            .is_empty());
     }
 }

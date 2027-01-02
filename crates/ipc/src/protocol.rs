@@ -27,11 +27,13 @@ pub enum IpcCommand {
     GetMemoryInfo,
     GetMemoryHistory,
     GetMemoryCleanHistory,
+    GetMemoryCleanEffectiveness,
     GetAdvancedMemoryCapabilities,
     GetProcessList,
     GetProcessDetail,
     SetProcessPriority,
     SetProcessCpuSets,
+    SetProcessEfficiencyMode,
     RestoreProcessOriginal,
     TerminateProcess,
     SuspendProcess,
@@ -51,9 +53,12 @@ pub enum IpcCommand {
     UpsertPerformanceProfile,
     DeletePerformanceProfile,
     ActivatePerformanceMode,
+    ExportRulesBundle,
+    ImportRulesBundle,
     ListPowerPlans,
     SetActivePowerPlan,
     GetOperationLogs,
+    ClearOperationLogs,
     ExportLogsCsv,
     ReportForegroundPid,
     GetAppConfig,
@@ -70,6 +75,7 @@ impl IpcCommand {
             self,
             Self::SetProcessPriority
                 | Self::SetProcessCpuSets
+                | Self::SetProcessEfficiencyMode
                 | Self::RestoreProcessOriginal
                 | Self::TerminateProcess
                 | Self::SuspendProcess
@@ -83,7 +89,9 @@ impl IpcCommand {
                 | Self::UpsertPerformanceProfile
                 | Self::DeletePerformanceProfile
                 | Self::ActivatePerformanceMode
+                | Self::ImportRulesBundle
                 | Self::SetActivePowerPlan
+                | Self::ClearOperationLogs
                 | Self::UpdateAppConfig
                 | Self::PurgeOldData
         )

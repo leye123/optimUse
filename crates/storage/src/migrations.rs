@@ -4,7 +4,7 @@ use optimizer_common::{OptimizerError, Result};
 use rusqlite::Connection;
 
 /// Current SQLite database schema version.
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
 
 /// Applies all pending SQLite schema migrations inside transactions.
 pub fn run_migrations(conn: &mut Connection) -> Result<()> {
@@ -183,6 +183,24 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
 
         tx.commit()
             .map_err(|e| OptimizerError::StorageError(format!("Commit migration v3 failed: {e}")))?;
+    }
+
+    if current_version < 4 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| OptimizerError::StorageError(format!("Begin migration v4 failed: {e}")))?;
+
+        tx.execute_batch("ALTER TABLE process_rules ADD COLUMN efficiency_mode INTEGER;")
+            .map_err(|e| OptimizerError::StorageError(format!("Migration v4 DDL failed: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![4i64, chrono::Utc::now().timestamp_millis()],
+        )
+        .map_err(|e| OptimizerError::StorageError(format!("Record migration v4 failed: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| OptimizerError::StorageError(format!("Commit migration v4 failed: {e}")))?;
     }
 
     Ok(())

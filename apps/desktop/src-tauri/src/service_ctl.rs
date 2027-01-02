@@ -12,11 +12,21 @@ use optimizer_common::{OptimizerError, Result};
 use optimizer_windows::handle::{map_win_error, OwnedHandle};
 use optimizer_windows::process::control::is_current_process_elevated;
 use serde::{Deserialize, Serialize};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Security::{
+    DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+};
+use windows::Win32::System::Threading::{
+    CreateProcessWithTokenW, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+    WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, LOGON_WITH_PROFILE,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetShellWindow, GetWindowThreadProcessId, SW_HIDE, SW_SHOWNORMAL,
+};
 
 const SERVICE_EXE_NAME: &str = "SystemOptimizerService.exe";
 
@@ -203,6 +213,119 @@ pub fn relaunch_gui_as_admin() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// De-elevates an elevated GUI process (e.g., launched from an elevated NSIS silent installer)
+/// back to the interactive desktop Explorer shell's standard user token using the documented
+/// `GetShellWindow` + `DuplicateTokenEx` + `CreateProcessWithTokenW` pattern.
+///
+/// Returns `Ok(true)` if the de-elevated child instance was launched cleanly (caller should exit),
+/// or `Ok(false)` if no de-elevation was needed or desktop shell was unavailable.
+pub fn try_relaunch_self_deelevated(forward_args: &[String]) -> Result<bool> {
+    if !is_current_process_elevated() {
+        return Ok(false);
+    }
+
+    // SAFETY: `GetShellWindow` queries the interactive desktop shell window handle (`explorer.exe`).
+    let shell_hwnd = unsafe { GetShellWindow() };
+    if shell_hwnd.0.is_null() {
+        return Ok(false);
+    }
+
+    let mut shell_pid: u32 = 0;
+    // SAFETY: Valid HWND + output stack pointer.
+    unsafe { GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid)) };
+    if shell_pid == 0 {
+        return Ok(false);
+    }
+
+    // SAFETY: Open Explorer with minimal query rights, immediately wrapped in `OwnedHandle`.
+    let shell_proc_raw =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) }
+            .map_err(|e| map_win_error("OpenProcess(explorer)", "deelevate", e))?;
+    let Some(shell_proc) = OwnedHandle::from_raw(shell_proc_raw) else {
+        return Ok(false);
+    };
+
+    let mut raw_shell_token = HANDLE::default();
+    // SAFETY: Valid process handle; resulting token wrapped in `OwnedHandle`.
+    unsafe { OpenProcessToken(shell_proc.as_raw(), TOKEN_DUPLICATE, &mut raw_shell_token) }
+        .map_err(|e| map_win_error("OpenProcessToken(explorer)", "deelevate", e))?;
+    let Some(shell_token) = OwnedHandle::from_raw(raw_shell_token) else {
+        return Ok(false);
+    };
+
+    let mut raw_primary = HANDLE::default();
+    let desired_access = TOKEN_ASSIGN_PRIMARY
+        | TOKEN_DUPLICATE
+        | TOKEN_QUERY
+        | TOKEN_ADJUST_DEFAULT
+        | TOKEN_ADJUST_SESSIONID;
+    // SAFETY: Valid source token handle; duplicated primary token immediately wrapped in `OwnedHandle`.
+    unsafe {
+        DuplicateTokenEx(
+            shell_token.as_raw(),
+            desired_access,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut raw_primary,
+        )
+    }
+    .map_err(|e| map_win_error("DuplicateTokenEx(explorer)", "deelevate", e))?;
+    let Some(primary_token) = OwnedHandle::from_raw(raw_primary) else {
+        return Ok(false);
+    };
+
+    let exe = std::env::current_exe().map_err(|e| {
+        OptimizerError::ServiceError(format!("Unable to resolve current GUI executable path: {e}"))
+    })?;
+    let exe_str = exe.to_string_lossy();
+    let working_dir = exe
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let mut cmdline = format!("\"{exe_str}\"");
+    for arg in forward_args {
+        if !arg.is_empty() && !arg.contains('\0') {
+            cmdline.push(' ');
+            cmdline.push_str(arg);
+        }
+    }
+
+    let exe_w = to_wide_null(&exe_str);
+    let mut cmd_w = to_wide_null(&cmdline);
+    let dir_w = (!working_dir.is_empty()).then(|| to_wide_null(&working_dir));
+
+    let si = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+
+    // SAFETY: All wide string buffers and `STARTUPINFOW` remain valid across the synchronous
+    // `CreateProcessWithTokenW` call; returned handles are closed immediately via `OwnedHandle`.
+    unsafe {
+        CreateProcessWithTokenW(
+            primary_token.as_raw(),
+            LOGON_WITH_PROFILE,
+            PCWSTR(exe_w.as_ptr()),
+            Some(PWSTR(cmd_w.as_mut_ptr())),
+            CREATE_UNICODE_ENVIRONMENT,
+            None,
+            dir_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            &si,
+            &mut pi,
+        )
+    }
+    .map_err(|e| map_win_error("CreateProcessWithTokenW", "deelevate", e))?;
+
+    let _proc_guard = OwnedHandle::from_raw(pi.hProcess);
+    let _thread_guard = OwnedHandle::from_raw(pi.hThread);
+    Ok(true)
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {

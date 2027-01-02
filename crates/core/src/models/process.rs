@@ -122,6 +122,19 @@ pub struct CpuSetInfo {
     pub allocated: bool,
 }
 
+/// Effective CPU assignment mechanism applied to a process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CpuAffinityMode {
+    /// No restriction applied (Windows schedules freely across all logical processors).
+    #[default]
+    Unrestricted,
+    /// Modern multi-group Windows CPU Sets (`SetProcessDefaultCpuSets`).
+    CpuSets,
+    /// Fallback single-group (<64 CPU) legacy bitmask (`SetProcessAffinityMask`).
+    LegacyAffinityFallback,
+}
+
 /// Process CPU affinity / CPU Sets representation supporting >64 logical processors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuAffinityInfo {
@@ -131,8 +144,27 @@ pub struct CpuAffinityInfo {
     pub legacy_mask: Option<u64>,
     /// System affinity bitmask for the process's primary group.
     pub system_mask: Option<u64>,
-    /// Whether `GetProcessDefaultCpuSets` succeeded.
+    /// Whether modern CPU Sets API is actively governing this process.
     pub uses_cpu_sets: bool,
+    /// Explicit effective mode distinguishing CPU Sets vs legacy affinity mask fallback.
+    #[serde(default)]
+    pub mode: CpuAffinityMode,
+    /// Non-empty explanation when `SetProcessDefaultCpuSets` degraded to legacy affinity mask.
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+}
+
+/// Returns a sorted, deduplicated copy of CPU Set IDs for order-insensitive comparisons.
+pub fn normalize_cpu_sets(ids: &[u32]) -> Vec<u32> {
+    let mut out = ids.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Order- and duplicate-insensitive comparison of two CPU Set ID slices.
+pub fn cpu_sets_equal(a: &[u32], b: &[u32]) -> bool {
+    normalize_cpu_sets(a) == normalize_cpu_sets(b)
 }
 
 /// High-level execution state of a process.
@@ -186,6 +218,7 @@ pub struct RawProcessSample {
     pub thread_count: u32,
     pub handle_count: u32,
     pub priority: Option<PriorityClass>,
+    pub efficiency_mode: Option<bool>,
     pub cpu_sets: Vec<u32>,
     pub affinity_mask: Option<u64>,
     pub username: Option<String>,
@@ -217,6 +250,9 @@ pub struct ProcessInfo {
     pub thread_count: u32,
     pub handle_count: u32,
     pub priority: Option<PriorityClass>,
+    /// Whether Windows 10/11 EcoQoS Efficiency Mode (`ProcessPowerThrottling`) is active.
+    #[serde(default)]
+    pub efficiency_mode: Option<bool>,
     pub cpu_sets: Vec<u32>,
     pub affinity_mask: Option<u64>,
     pub username: Option<String>,

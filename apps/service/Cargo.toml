@@ -25,4 +25,5 @@ chrono.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+uuid.workspace = true
 windows-service.workspace = true

@@ -116,6 +116,23 @@ pub struct PowerPlanInfo {
     pub is_active: bool,
 }
 
+/// Persisted rollback snapshot for active Performance/Game mode power plan & mode restoration,
+/// surviving unexpected service restarts or crashes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeRollbackSnapshot {
+    pub active_profile_id: String,
+    pub previous_profile_id: Option<String>,
+    pub previous_power_plan_guid: Option<String>,
+}
+
+/// Persisted rollback snapshot for a rule-triggered Windows power plan override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulePowerOverrideSnapshot {
+    pub rule_id: String,
+    pub previous_plan_guid: String,
+    pub trigger_identity: ProcessIdentity,
+}
+
 /// Persisted snapshot of original process attributes before software modification,
 /// enabling verified rollback and crash recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +143,10 @@ pub struct SavedProcessState {
     pub applied_priority: Option<PriorityClass>,
     pub original_cpu_sets: Option<Vec<u32>>,
     pub applied_cpu_sets: Option<Vec<u32>>,
+    #[serde(default)]
+    pub original_efficiency_mode: Option<bool>,
+    #[serde(default)]
+    pub applied_efficiency_mode: Option<bool>,
     /// Source identifier (e.g. `"manual"`, `"rule:<id>"`, `"scheduler"`, `"mode:<id>"`).
     pub source: String,
     pub saved_at_ms: i64,

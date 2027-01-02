@@ -4,8 +4,10 @@ import type {
   AdvancedMemoryCapabilities,
   AppConfig,
   BulkWorkingSetCleanResult,
+  BundleImportSummary,
   CpuAffinityInfo,
   DynamicSchedulerSnapshot,
+  MemoryCleanEffectiveness,
   MemoryHistoryPoint,
   OperationLogEntry,
   PerformanceProfile,
@@ -55,6 +57,8 @@ export const backend = {
     }),
   setProcessCpuSets: (pid: number, cpuSetIds: number[]) =>
     invoke<CpuAffinityInfo>('set_process_cpu_sets', { pid, cpuSetIds }),
+  setProcessEfficiencyMode: (pid: number, enabled: boolean) =>
+    invoke<boolean>('set_process_efficiency_mode', { pid, enabled }),
   restoreProcessOriginal: (pid: number) =>
     invoke<OperationLogEntry>('restore_process_original', { pid }),
   terminateProcess: (pid: number) => invoke<OperationLogEntry>('terminate_process', { pid }),
@@ -66,6 +70,8 @@ export const backend = {
   getMemoryHistory: (sinceMs = 0, limit = 240) =>
     invoke<MemoryHistoryPoint[]>('get_memory_history', { sinceMs, limit }),
   getMemoryCleanHistory: () => invoke<WorkingSetCleanResult[]>('get_memory_clean_history'),
+  getMemoryCleanEffectiveness: () =>
+    invoke<MemoryCleanEffectiveness[]>('get_memory_clean_effectiveness'),
   getAdvancedMemoryCapabilities: () =>
     invoke<AdvancedMemoryCapabilities>('get_advanced_memory_capabilities'),
   cleanProcessWorkingSet: (pid: number) =>
@@ -98,6 +104,8 @@ export const backend = {
     search: string | null = null,
     limit = 300,
   ) => invoke<OperationLogEntry[]>('get_operation_logs', { category, sinceMs, search, limit }),
+  clearOperationLogs: (category: string | null = null) =>
+    invoke<number>('clear_operation_logs', { category }),
   exportLogsCsv: (
     category: string | null = null,
     sinceMs: number | null = null,
@@ -108,6 +116,8 @@ export const backend = {
   updateAppConfig: (config: AppConfig) => invoke<AppConfig>('update_app_config', { config }),
   purgeOldData: () => invoke<number>('purge_old_data'),
   exportDataJson: () => invoke<string>('export_data_json'),
+  exportRulesBundle: () => invoke<string>('export_rules_bundle'),
+  importRulesBundle: (json: string) => invoke<BundleImportSummary>('import_rules_bundle', { json }),
 
   getAppVersion: () => invoke<string>('get_app_version'),
   checkForUpdates: (githubRepo?: string, includePrereleases?: boolean) =>

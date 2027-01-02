@@ -3,10 +3,13 @@
 //! Handles exited processes, access denied (PPL / elevated targets), and PID reuse gracefully
 //! without ever aborting enumeration or holding persistent process handles.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
+use std::sync::OnceLock;
 
+use parking_lot::Mutex;
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{FILETIME, HANDLE};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -28,13 +31,40 @@ use windows::Win32::System::Threading::{
 };
 
 use optimizer_common::{OptimizerError, Result};
-use optimizer_core::{PriorityClass, ProcessIdentity, ProcessStatus, RawProcessSample};
+use optimizer_core::{
+    normalize_cpu_sets, PriorityClass, ProcessIdentity, ProcessStatus, RawProcessSample,
+};
 
 use crate::handle::{
     filetime_to_u64, filetime_to_unix_ms, map_win_error, LocalAllocGuard, OwnedHandle,
 };
 
-/// Enumerates all running Windows processes using `CreateToolhelp32Snapshot` + `Process32FirstW/NextW`.
+#[derive(Debug, Clone)]
+struct CachedProcessMeta {
+    exe_path: Option<String>,
+    username: Option<String>,
+    user_sid: Option<String>,
+    session_id: Option<u32>,
+    is_elevated: Option<bool>,
+}
+
+#[derive(Default)]
+struct ProcessMetaCache {
+    by_identity: HashMap<ProcessIdentity, CachedProcessMeta>,
+    sid_to_account: HashMap<String, Option<String>>,
+}
+
+static PROCESS_META_CACHE: OnceLock<Mutex<ProcessMetaCache>> = OnceLock::new();
+
+fn meta_cache() -> &'static Mutex<ProcessMetaCache> {
+    PROCESS_META_CACHE.get_or_init(|| Mutex::new(ProcessMetaCache::default()))
+}
+
+const MAX_CACHED_SIDS: usize = 256;
+
+/// Enumerates all running Windows processes using `CreateToolhelp32Snapshot` + `Process32FirstW/NextW`,
+/// caching immutable per-`ProcessIdentity` metadata (`exe_path`, token user/SID, elevation, session)
+/// and pruning exited instances every pass to minimize per-second Win32 syscall overhead.
 pub fn enumerate_processes() -> Result<Vec<RawProcessSample>> {
     // SAFETY: `CreateToolhelp32Snapshot` with `TH32CS_SNAPPROCESS` takes plain integer arguments
     // and returns an owned snapshot handle wrapped immediately in `OwnedHandle`.
@@ -52,10 +82,12 @@ pub fn enumerate_processes() -> Result<Vec<RawProcessSample>> {
     };
 
     let mut results = Vec::with_capacity(256);
+    let mut live_identities = HashSet::with_capacity(256);
 
     // SAFETY: `snapshot` is a valid Toolhelp32 snapshot handle and `entry.dwSize` is initialized.
     let first_ok = unsafe { Process32FirstW(snapshot.as_raw(), &mut entry) };
     if first_ok.is_err() {
+        meta_cache().lock().by_identity.clear();
         return Ok(results);
     }
 
@@ -66,11 +98,23 @@ pub fn enumerate_processes() -> Result<Vec<RawProcessSample>> {
         let name = utf16_null_terminated_to_string(&entry.szExeFile);
 
         let sample = collect_single_process(pid, parent_pid, thread_count, name);
+        if sample.identity.creation_time_100ns != 0 {
+            live_identities.insert(sample.identity);
+        }
         results.push(sample);
 
         // SAFETY: `snapshot` remains valid for the duration of this loop; `entry` is reused.
         if unsafe { Process32NextW(snapshot.as_raw(), &mut entry) }.is_err() {
             break;
+        }
+    }
+
+    // Prune exited process identities every tick so cache stays strictly bounded by live processes.
+    {
+        let mut cache = meta_cache().lock();
+        cache.by_identity.retain(|id, _| live_identities.contains(id));
+        if cache.sid_to_account.len() > MAX_CACHED_SIDS {
+            cache.sid_to_account.clear();
         }
     }
 
@@ -98,11 +142,12 @@ fn collect_single_process(
         thread_count,
         handle_count: 0,
         priority: None,
+        efficiency_mode: None,
         cpu_sets: Vec::new(),
         affinity_mask: None,
         username: None,
         user_sid: None,
-        session_id: process_session_id(pid),
+        session_id: None,
         is_elevated: None,
         is_critical: pid == 0 || pid == 4,
         access_limited: false,
@@ -110,6 +155,7 @@ fn collect_single_process(
     };
 
     if pid == 0 || pid == 4 {
+        sample.session_id = Some(0);
         sample.access_limited = true;
         return sample;
     }
@@ -119,11 +165,13 @@ fn collect_single_process(
     // and closed before returning from this function.
     let Ok(raw_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
     else {
+        sample.session_id = process_session_id(pid);
         sample.access_limited = true;
         return sample;
     };
 
     let Some(handle) = OwnedHandle::from_raw(raw_handle) else {
+        sample.session_id = process_session_id(pid);
         sample.access_limited = true;
         return sample;
     };
@@ -144,8 +192,42 @@ fn collect_single_process(
         sample.user_time_100ns = filetime_to_u64(user);
     }
 
-    // 2. Full executable path.
-    sample.exe_path = query_full_image_path(h);
+    // 2. Immutable per-identity metadata (full path, session ID, token user/SID/elevation):
+    //    served from cache when `creation_time_100ns` matches, cutting redundant LSA/token syscalls.
+    let cached_meta = if sample.identity.creation_time_100ns != 0 {
+        meta_cache().lock().by_identity.get(&sample.identity).cloned()
+    } else {
+        None
+    };
+
+    if let Some(meta) = cached_meta {
+        sample.exe_path = meta.exe_path;
+        sample.username = meta.username;
+        sample.user_sid = meta.user_sid;
+        sample.session_id = meta.session_id;
+        sample.is_elevated = meta.is_elevated;
+    } else {
+        let exe_path = query_full_image_path(h);
+        let session_id = process_session_id(pid);
+        let (username, user_sid, is_elevated) = query_token_user_and_elevation(h);
+        if sample.identity.creation_time_100ns != 0 {
+            meta_cache().lock().by_identity.insert(
+                sample.identity,
+                CachedProcessMeta {
+                    exe_path: exe_path.clone(),
+                    username: username.clone(),
+                    user_sid: user_sid.clone(),
+                    session_id,
+                    is_elevated,
+                },
+            );
+        }
+        sample.exe_path = exe_path;
+        sample.username = username;
+        sample.user_sid = user_sid;
+        sample.session_id = session_id;
+        sample.is_elevated = is_elevated;
+    }
 
     // 3. Memory counters (WorkingSet, PeakWorkingSet, PagefileUsage, PrivateUsage).
     let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
@@ -176,12 +258,13 @@ fn collect_single_process(
         sample.handle_count = handle_count;
     }
 
-    // 5. Priority class.
+    // 5. Priority class & EcoQoS Efficiency Mode (`ProcessPowerThrottling`).
     // SAFETY: Valid handle with query permission.
     let raw_priority = unsafe { GetPriorityClass(h) };
     if raw_priority != 0 {
         sample.priority = PriorityClass::from_win32_raw(raw_priority);
     }
+    sample.efficiency_mode = crate::process::efficiency::query_efficiency_mode_handle(h);
 
     // 6. CPU Sets (supports >64 logical CPUs) + legacy affinity mask fallback info.
     sample.cpu_sets = query_default_cpu_sets(h);
@@ -192,18 +275,12 @@ fn collect_single_process(
         sample.affinity_mask = Some(proc_mask as u64);
     }
 
-    // 7. Critical process flag (`IsProcessCritical`).
+    // 7. Critical process flag (`IsProcessCritical` — fast single syscall, kept live).
     let mut critical = BOOL(0);
     // SAFETY: Valid handle with PROCESS_QUERY_LIMITED_INFORMATION.
     if unsafe { IsProcessCritical(h, &mut critical) }.is_ok() {
         sample.is_critical = critical.as_bool();
     }
-
-    // 8. Token elevation, user SID & username (best-effort; fails cleanly for higher-privilege processes).
-    let (username, user_sid, is_elevated) = query_token_user_and_elevation(h);
-    sample.username = username;
-    sample.user_sid = user_sid;
-    sample.is_elevated = is_elevated;
 
     sample
 }
@@ -259,7 +336,7 @@ pub(crate) fn query_default_cpu_sets(handle: HANDLE) -> Vec<u32> {
     // SAFETY: `ids` has capacity for `required` u32 elements.
     if unsafe { GetProcessDefaultCpuSets(handle, Some(&mut ids), &mut written) }.as_bool() {
         ids.truncate(written as usize);
-        ids
+        normalize_cpu_sets(&ids)
     } else {
         Vec::new()
     }
@@ -347,10 +424,9 @@ pub(crate) fn query_token_user_and_elevation(
         {
             // SAFETY: Buffer contains a valid `TOKEN_USER` struct initialized by `GetTokenInformation`.
             let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-            (
-                lookup_sid_account(token_user.User.Sid),
-                sid_to_string(token_user.User.Sid),
-            )
+            let sid_str = sid_to_string(token_user.User.Sid);
+            let account = lookup_sid_account_cached(token_user.User.Sid, sid_str.as_deref());
+            (account, sid_str)
         } else {
             (None, None)
         }
@@ -359,6 +435,22 @@ pub(crate) fn query_token_user_and_elevation(
     };
 
     (username, user_sid, is_elevated)
+}
+
+fn lookup_sid_account_cached(sid: PSID, sid_str: Option<&str>) -> Option<String> {
+    if let Some(key) = sid_str
+        && let Some(cached) = meta_cache().lock().sid_to_account.get(key).cloned()
+    {
+        return cached;
+    }
+    let resolved = lookup_sid_account(sid);
+    if let Some(key) = sid_str {
+        meta_cache()
+            .lock()
+            .sid_to_account
+            .insert(key.to_string(), resolved.clone());
+    }
+    resolved
 }
 
 fn lookup_sid_account(sid: windows::Win32::Security::PSID) -> Option<String> {
